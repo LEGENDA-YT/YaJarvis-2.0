@@ -1,0 +1,23 @@
+{
+  "id": "yandexhome",
+  "name": "Яндекс Умный дом",
+  "version": "1.2.0",
+  "description": "Управление Яндекс Умным домом и чтение показаний всех устройств с единицами и временем обновления.",
+  "kind": "lua",
+  "main": "main.lua",
+  "api": 1,
+  "category": "home",
+  "icon": "home",
+  "provides": [
+    "yandexhome"
+  ],
+  "permissions": [
+    "network",
+    "tools"
+  ],
+  "network_allow": [
+    "api.iot.yandex.net"
+  ],
+  "author": "YaJarvis",
+  "min_core": "0.10.0"
+}

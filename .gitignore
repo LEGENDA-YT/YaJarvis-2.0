@@ -1,0 +1,27 @@
+# Build outputs
+**/build/
+**/target/
+**/.gradle/
+**/node_modules/
+android/local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# IDE / OS
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Local dumps, archives and secrets
+*.zip
+dump_*.txt
+pack_*.ps1
+settings.json
+seed.json
+chatgpt-chat.json
+*.jks
+*.keystore

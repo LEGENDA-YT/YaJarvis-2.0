@@ -1,0 +1,651 @@
+//! Локальное управление Wi-Fi через `wpa_cli -i wlan0` для автономной работы без maind/wifid.
+//! Никогда не логирует пароли Wi-Fi (PSK) и отклоняет управляющие символы.
+
+use serde::{Deserialize, Serialize};
+use std::process::Command;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct WifiStatus {
+    pub supported: bool,
+    pub connected: bool,
+    pub ssid: String,
+    pub ip: String,
+    pub state: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ScanEntry {
+    pub ssid: String,
+    pub signal: i32,
+    pub secured: bool,
+    #[serde(default)]
+    pub freq: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SavedNetwork {
+    pub id: u32,
+    pub ssid: String,
+    pub current: bool,
+    pub disabled: bool,
+}
+
+pub fn decode_wpa_ssid(raw: &str) -> String {
+    let b = raw.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 3 < b.len() && b[i + 1] == b'x' {
+            if let Ok(hex) = std::str::from_utf8(&b[i + 2..i + 4])
+                && let Ok(val) = u8::from_str_radix(hex, 16)
+            {
+                out.push(val);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn parse_status(raw: &str) -> WifiStatus {
+    let mut st = WifiStatus {
+        supported: true,
+        ..Default::default()
+    };
+    for line in raw.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            match k.trim() {
+                "ssid" => st.ssid = decode_wpa_ssid(v.trim()),
+                "ip_address" => st.ip = v.trim().to_string(),
+                "wpa_state" => {
+                    st.state = v.trim().to_string();
+                    st.connected = st.state == "COMPLETED";
+                }
+                _ => {}
+            }
+        }
+    }
+    st
+}
+
+pub fn parse_scan_results(raw: &str) -> Vec<ScanEntry> {
+    let mut by_ssid: std::collections::BTreeMap<String, ScanEntry> = std::collections::BTreeMap::new();
+    for line in raw.lines().skip(1) {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 5 {
+            continue;
+        }
+        let ssid = decode_wpa_ssid(cols[4].trim());
+        if ssid.is_empty() {
+            continue;
+        }
+        let freq = cols[1].trim().parse::<u32>().unwrap_or(0);
+        let signal = cols[2].trim().parse::<i32>().unwrap_or(-100);
+        let flags = cols[3];
+        let secured = flags.contains("WPA") || flags.contains("WEP") || flags.contains("RSN");
+        by_ssid
+            .entry(ssid.clone())
+            .and_modify(|e| {
+                if signal > e.signal {
+                    e.signal = signal;
+                    e.secured = secured;
+                    e.freq = freq;
+                }
+            })
+            .or_insert(ScanEntry { ssid, signal, secured, freq });
+    }
+    let mut out: Vec<ScanEntry> = by_ssid.into_values().collect();
+    out.sort_by(|a, b| b.signal.cmp(&a.signal));
+    out
+}
+
+pub fn parse_list_networks(raw: &str) -> Vec<SavedNetwork> {
+    let mut out = vec![];
+    for line in raw.lines().skip(1) {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 2 {
+            continue;
+        }
+        let Ok(id) = cols[0].trim().parse::<u32>() else {
+            continue;
+        };
+        let flags = cols.get(3).copied().unwrap_or("");
+        out.push(SavedNetwork {
+            id,
+            ssid: decode_wpa_ssid(cols[1].trim()),
+            current: flags.contains("[CURRENT]"),
+            disabled: flags.contains("[DISABLED]"),
+        });
+    }
+    out
+}
+
+pub const WPA_CONF_PATH: &str = "/bkupgrade/data/wpa_supplicant.conf";
+
+pub(crate) fn validate_ssid(ssid: &str) -> Result<String, String> {
+    let s = ssid.trim();
+    if s.is_empty() || s.len() > 32 || s.chars().any(|c| c.is_control() || c == '"' || c == '\\') {
+        return Err("Некорректное имя сети (SSID)".into());
+    }
+    Ok(s.to_string())
+}
+
+pub(crate) fn validate_psk(psk: &str) -> Result<(), String> {
+    if psk.is_empty() {
+        return Ok(());
+    }
+    if !(8..=63).contains(&psk.len()) || psk.chars().any(|c| c.is_control() || c == '"' || c == '\\') {
+        return Err("Пароль Wi-Fi должен быть от 8 до 63 символов без спецсимволов кавычек".into());
+    }
+    Ok(())
+}
+
+fn block_field<'a>(block: &'a str, key: &str) -> Option<&'a str> {
+    for line in block.lines() {
+        let trimmed = line.trim();
+        let Some((k, v)) = trimmed.split_once('=') else { continue };
+        if k.trim() == key {
+            return Some(v.trim());
+        }
+    }
+    None
+}
+
+fn block_ssid(block: &str) -> Option<String> {
+    let val = block_field(block, "ssid")?;
+    if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        Some(inner.to_string())
+    } else {
+        Some(decode_wpa_ssid(val))
+    }
+}
+
+/// Объединяет сохранённый `wpa_supplicant.conf` с новой сетью (или сбрасывает старые при `forget_old`).
+/// Никогда не логирует пароль сети (PSK).
+pub fn merge_wpa_supplicant_conf(existing: &str, ssid: &str, psk: &str, forget_old: bool) -> Result<String, String> {
+    let ssid = validate_ssid(ssid)?;
+    validate_psk(psk)?;
+
+    let mut headers: Vec<String> = Vec::new();
+    let mut blocks: Vec<String> = Vec::new();
+    let mut cur_block: Option<String> = None;
+
+    for raw_line in existing.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(ref mut block) = cur_block {
+            block.push('\n');
+            block.push_str(raw_line);
+            if trimmed == "}" {
+                blocks.push(std::mem::take(block));
+                cur_block = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("network=") && trimmed.ends_with('{') {
+            cur_block = Some(raw_line.to_string());
+        } else if !trimmed.is_empty() {
+            headers.push(raw_line.to_string());
+        }
+    }
+
+    let has_ctrl = headers.iter().any(|l| l.trim_start().starts_with("ctrl_interface="));
+    let has_upd = headers.iter().any(|l| l.trim_start().starts_with("update_config="));
+    if !has_ctrl {
+        headers.insert(0, "ctrl_interface=/var/run/wpa_supplicant".into());
+    }
+    if !has_upd {
+        let pos = usize::from(!has_ctrl);
+        headers.insert(pos.min(headers.len()), "update_config=1".into());
+    }
+
+    let kept: Vec<String> = if forget_old {
+        Vec::new()
+    } else {
+        blocks
+            .into_iter()
+            .filter(|b| block_ssid(b).as_deref() != Some(ssid.as_str()))
+            .collect()
+    };
+
+    let next_prio = if forget_old {
+        10
+    } else {
+        let max_prio = kept
+            .iter()
+            .filter_map(|b| block_field(b, "priority")?.parse::<i32>().ok())
+            .fold(0i32, |acc, p| acc.max(p));
+        max_prio.saturating_add(10)
+    };
+
+    let mut out = headers.join("\n");
+    out.push_str("\n");
+    for b in &kept {
+        out.push('\n');
+        out.push_str(b.trim());
+        out.push('\n');
+    }
+    out.push('\n');
+    out.push_str("network={\n");
+    out.push_str(&format!("\tssid=\"{ssid}\"\n"));
+    out.push_str("\tscan_ssid=1\n");
+    if psk.is_empty() {
+        out.push_str("\tkey_mgmt=NONE\n");
+    } else {
+        out.push_str(&format!("\tpsk=\"{psk}\"\n"));
+        out.push_str("\tkey_mgmt=WPA-PSK\n");
+        out.push_str("\tauth_alg=OPEN\n");
+    }
+    out.push_str(&format!("\tpriority={next_prio}\n"));
+    out.push_str("}\n");
+    Ok(out)
+}
+
+pub fn write_wpa_supplicant_conf(path: &std::path::Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    crate::settings::write_atomic(path, content.as_bytes(), 0o600)
+        .map_err(|e| format!("запись {}: {e}", path.display()))
+}
+
+pub fn parse_usable_sta_ipv4(raw: &str) -> Option<std::net::Ipv4Addr> {
+    let ip: std::net::Ipv4Addr = raw.trim().parse().ok()?;
+    let oct = ip.octets();
+    if ip.is_loopback() || ip.is_unspecified() || (oct[0] == 169 && oct[1] == 254) || (oct[0] == 192 && oct[1] == 168 && oct[2] == 4) {
+        return None;
+    }
+    Some(ip)
+}
+
+pub fn parse_wlan0_ipv4(ip_output: &str) -> Option<String> {
+    for line in ip_output.lines() {
+        let mut tokens = line.split_whitespace();
+        while let Some(tok) = tokens.next() {
+            if tok != "inet" {
+                continue;
+            }
+            let Some(cidr) = tokens.next() else { break };
+            let ip_str = cidr.split('/').next().unwrap_or("");
+            if let Some(ip) = parse_usable_sta_ipv4(ip_str) {
+                return Some(ip.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn read_wlan0_ipv4_output() -> Option<String> {
+    if !cfg!(unix) {
+        return None;
+    }
+    let bin = if std::path::Path::new("/sbin/ip").exists() {
+        "/sbin/ip"
+    } else {
+        "ip"
+    };
+    let out = Command::new(bin)
+        .args(["-4", "-o", "addr", "show", "dev", "wlan0"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub fn has_ipv4_on_wlan0() -> Option<String> {
+    read_wlan0_ipv4_output().as_deref().and_then(parse_wlan0_ipv4)
+}
+
+pub fn evaluate_sta_connectivity(
+    wpa: Option<&WifiStatus>,
+    ip_stdout: Option<&str>,
+    operstate: Option<&str>,
+    carrier: Option<&str>,
+) -> Option<std::net::Ipv4Addr> {
+    if let Some(st) = wpa
+        && st.supported
+    {
+        if !st.connected {
+            return None;
+        }
+    } else {
+        let up = operstate.map(str::trim) == Some("up");
+        let link = carrier.map(str::trim) == Some("1");
+        if !up || !link {
+            return None;
+        }
+    }
+    ip_stdout
+        .and_then(parse_wlan0_ipv4)
+        .and_then(|s| parse_usable_sta_ipv4(&s))
+        .or_else(|| wpa.and_then(|s| parse_usable_sta_ipv4(&s.ip)))
+}
+
+pub fn connected_sta_ipv4() -> (Option<std::net::Ipv4Addr>, String) {
+    if !cfg!(unix) {
+        return (None, "non-unix".into());
+    }
+    let wpa = run_wpa(&["status"]).ok().map(|raw| parse_status(&raw));
+    let ip_stdout = read_wlan0_ipv4_output();
+    let operstate = std::fs::read_to_string("/sys/class/net/wlan0/operstate").ok();
+    let carrier = std::fs::read_to_string("/sys/class/net/wlan0/carrier").ok();
+
+    let ip = evaluate_sta_connectivity(
+        wpa.as_ref(),
+        ip_stdout.as_deref(),
+        operstate.as_deref(),
+        carrier.as_deref(),
+    );
+    let diag = if let Some(ref st) = wpa
+        && st.supported
+    {
+        let ip_diag = if ip.is_some() {
+            "ok"
+        } else if st.connected {
+            "no-ipv4"
+        } else {
+            "disconnected"
+        };
+        format!(
+            "wpa_state={},{}",
+            if st.state.is_empty() { "?" } else { st.state.as_str() },
+            ip_diag
+        )
+    } else {
+        format!(
+            "operstate={},carrier={}",
+            operstate.as_deref().map(str::trim).unwrap_or("?"),
+            carrier.as_deref().map(str::trim).unwrap_or("?")
+        )
+    };
+    (ip, diag)
+}
+
+fn run_wpa(args: &[&str]) -> Result<String, String> {
+    if !cfg!(unix) {
+        return Err("Wi-Fi настраивается только на колонке".into());
+    }
+    let bin = if std::path::Path::new("/usr/sbin/wpa_cli").exists() {
+        "/usr/sbin/wpa_cli"
+    } else {
+        "wpa_cli"
+    };
+    let out = Command::new(bin)
+        .args(["-i", "wlan0"])
+        .args(args)
+        .output()
+        .map_err(|e| format!("wpa_cli: {e}"))?;
+    if !out.status.success() {
+        return Err("wpa_cli завершился с ошибкой".into());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub fn status() -> WifiStatus {
+    run_wpa(&["status"]).map(|s| parse_status(&s)).unwrap_or_default()
+}
+
+pub fn list_networks() -> Result<Vec<SavedNetwork>, String> {
+    Ok(parse_list_networks(&run_wpa(&["list_networks"])?))
+}
+
+pub fn scan() -> Result<Vec<ScanEntry>, String> {
+    let before_raw = run_wpa(&["scan_results"]).unwrap_or_default();
+    let mut best = parse_scan_results(&before_raw);
+    if let Ok(resp) = run_wpa(&["scan"])
+        && resp.contains("FAIL-BUSY")
+    {
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let _ = run_wpa(&["scan"]);
+    }
+    let start = std::time::Instant::now();
+    let mut last_count = best.len();
+    let mut stable = 0u32;
+    let mut last_err: Option<String> = None;
+    while start.elapsed() < std::time::Duration::from_millis(4800) {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        match run_wpa(&["scan_results"]) {
+            Ok(raw) => {
+                let parsed = parse_scan_results(&raw);
+                if parsed.len() > best.len()
+                    || (!parsed.is_empty() && raw != before_raw && parsed.len() >= best.len())
+                {
+                    best = parsed;
+                }
+                if best.len() == last_count {
+                    stable += 1;
+                } else {
+                    last_count = best.len();
+                    stable = 0;
+                }
+                if start.elapsed() >= std::time::Duration::from_millis(2800)
+                    && best.len() >= 2
+                    && stable >= 2
+                {
+                    break;
+                }
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if best.is_empty()
+        && let Some(e) = last_err
+    {
+        return Err(e);
+    }
+    Ok(best)
+}
+
+pub fn connect(ssid: &str, psk: &str) -> Result<String, String> {
+    let ssid = validate_ssid(ssid)?;
+    validate_psk(psk)?;
+    let net_id_str = run_wpa(&["add_network"])?;
+    let net_id = net_id_str
+        .lines()
+        .last()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .ok_or_else(|| "Не удалось создать профиль сети".to_string())?;
+    let id_arg = net_id.to_string();
+    let ssid_arg = format!("\"{ssid}\"");
+    let res = (|| -> Result<(), String> {
+        let r1 = run_wpa(&["set_network", &id_arg, "ssid", &ssid_arg])?;
+        if !r1.contains("OK") {
+            return Err("Сеть не принята".into());
+        }
+        if psk.is_empty() {
+            let _ = run_wpa(&["set_network", &id_arg, "key_mgmt", "NONE"])?;
+        } else {
+            let psk_arg = format!("\"{psk}\"");
+            let r2 = run_wpa(&["set_network", &id_arg, "psk", &psk_arg])?;
+            if !r2.contains("OK") {
+                return Err("Некорректный пароль сети".into());
+            }
+        }
+        let _ = run_wpa(&["enable_network", &id_arg])?;
+        let _ = run_wpa(&["select_network", &id_arg])?;
+        let _ = run_wpa(&["save_config"])?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = run_wpa(&["remove_network", &id_arg]);
+        return Err(e);
+    }
+    Ok(format!("Сеть «{ssid}» добавлена и выбрана."))
+}
+
+pub fn remove(id: u32) -> Result<(), String> {
+    let s = run_wpa(&["remove_network", &id.to_string()])?;
+    if !s.contains("OK") {
+        return Err("Не удалось удалить сеть".into());
+    }
+    let _ = run_wpa(&["save_config"]);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_wpa_outputs_and_utf8_ssids() {
+        let st = parse_status("bssid=00:11:22:33:44:55\nssid=Dom_\\xd0\\x94\\xd0\\xbe\\xd0\\xbc\nip_address=192.168.2.72\nwpa_state=COMPLETED\n");
+        assert!(st.connected);
+        assert_eq!(st.ssid, "Dom_Дом");
+        assert_eq!(st.ip, "192.168.2.72");
+
+        let scan = parse_scan_results(
+            "bssid / frequency / signal level / flags / ssid\n00:11:22:33:44:55\t5180\t-45\t[WPA2-PSK-CCMP][ESS]\tHomeNet\n00:11:22:33:44:66\t2412\t-70\t[WPA2-PSK-CCMP][ESS]\tHomeNet\n00:11:22:33:44:77\t2437\t-60\t[ESS]\tGuest\n",
+        );
+        assert_eq!(scan.len(), 2);
+        assert_eq!(scan[0], ScanEntry { ssid: "HomeNet".into(), signal: -45, secured: true, freq: 5180 });
+        assert_eq!(scan[1], ScanEntry { ssid: "Guest".into(), signal: -60, secured: false, freq: 2437 });
+
+        let nets = parse_list_networks("network id / ssid / bssid / flags\n0\tHomeNet\tany\t[CURRENT]\n");
+        assert_eq!(nets, vec![SavedNetwork { id: 0, ssid: "HomeNet".into(), current: true, disabled: false }]);
+    }
+
+    #[test]
+    fn validates_ssid_and_psk_against_injection() {
+        assert!(validate_ssid("Home\"Net").is_err());
+        assert!(validate_ssid("").is_err());
+        assert!(validate_ssid("HomeNet").is_ok());
+        assert!(validate_psk("short").is_err());
+        assert!(validate_psk("bad\"pass123").is_err());
+        assert!(validate_psk("validpass123").is_ok());
+        assert!(validate_psk("").is_ok());
+    }
+
+    #[test]
+    fn merge_wpa_supplicant_preserves_replaces_and_forgets() {
+        let existing = "\
+ctrl_interface=/var/run/wpa_supplicant
+update_config=1
+
+network={
+\tssid=\"NewFPV_5G\"
+\tpsk=\"secret123\"
+\tkey_mgmt=WPA-PSK
+\tpriority=2222
+}
+
+network={
+\tssid=\"OldNet\"
+\tpsk=\"oldsecret\"
+\tkey_mgmt=WPA-PSK
+}
+";
+        let added = merge_wpa_supplicant_conf(existing, "GuestWiFi", "guestpass12", false).unwrap();
+        assert!(added.contains("ssid=\"NewFPV_5G\""));
+        assert!(added.contains("ssid=\"OldNet\""));
+        assert!(added.contains("ssid=\"GuestWiFi\""));
+        assert!(added.contains("priority=2232"));
+
+        // Повторное сохранение той же сети заменяет старый блок, а не плодит дубликат
+        let updated = merge_wpa_supplicant_conf(existing, "NewFPV_5G", "newpass1234", false).unwrap();
+        assert_eq!(updated.matches("ssid=\"NewFPV_5G\"").count(), 1);
+        assert!(updated.contains("psk=\"newpass1234\""));
+        assert!(updated.contains("ssid=\"OldNet\""));
+        assert!(updated.contains("priority=10"));
+
+        // Сброс старых сетей + открытая сеть
+        let forgotten = merge_wpa_supplicant_conf(existing, "OpenCafe", "", true).unwrap();
+        assert!(!forgotten.contains("NewFPV_5G"));
+        assert!(!forgotten.contains("OldNet"));
+        assert!(forgotten.contains("ssid=\"OpenCafe\""));
+        assert!(forgotten.contains("key_mgmt=NONE"));
+        assert!(forgotten.contains("priority=10"));
+
+        // Пустой конфиг + инъекция
+        let fresh = merge_wpa_supplicant_conf("", "HomeNet", "password12", false).unwrap();
+        assert!(fresh.contains("ctrl_interface=/var/run/wpa_supplicant"));
+        assert!(fresh.contains("update_config=1"));
+        assert!(fresh.contains("priority=10"));
+        assert!(merge_wpa_supplicant_conf("", "Bad\"Net", "password12", false).is_err());
+    }
+
+    #[test]
+    fn parse_wlan0_ipv4_filters_ap_and_link_local() {
+        assert_eq!(
+            parse_wlan0_ipv4("3: wlan0    inet 192.168.2.72/24 brd 192.168.2.255 scope global wlan0\n"),
+            Some("192.168.2.72".to_string())
+        );
+        assert_eq!(
+            parse_wlan0_ipv4("3: wlan0    inet 169.254.1.2/16 scope global wlan0\n"),
+            None
+        );
+        assert_eq!(
+            parse_wlan0_ipv4("3: wlan0    inet 192.168.4.1/24 scope global wlan0\n"),
+            None
+        );
+        assert_eq!(
+            parse_wlan0_ipv4("1: lo       inet 127.0.0.1/8 scope host lo\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn evaluate_sta_connectivity_ignores_stale_ip_when_disconnected() {
+        let ip_out = "3: wlan0    inet 192.168.2.72/24 brd 192.168.2.255 scope global wlan0\n";
+        let disconn = WifiStatus {
+            supported: true,
+            connected: false,
+            ssid: String::new(),
+            ip: "192.168.2.72".into(),
+            state: "DISCONNECTED".into(),
+        };
+        assert_eq!(
+            evaluate_sta_connectivity(Some(&disconn), Some(ip_out), Some("down"), Some("0")),
+            None
+        );
+
+        let scanning = WifiStatus {
+            state: "SCANNING".into(),
+            ..disconn.clone()
+        };
+        assert_eq!(
+            evaluate_sta_connectivity(Some(&scanning), Some(ip_out), Some("up"), Some("1")),
+            None
+        );
+
+        let ap_ip = WifiStatus {
+            supported: true,
+            connected: true,
+            ssid: "Home".into(),
+            ip: "192.168.4.1".into(),
+            state: "COMPLETED".into(),
+        };
+        assert_eq!(
+            evaluate_sta_connectivity(Some(&ap_ip), Some("3: wlan0 inet 192.168.4.1/24"), None, None),
+            None
+        );
+
+        let ok = WifiStatus {
+            supported: true,
+            connected: true,
+            ssid: "Home".into(),
+            ip: String::new(),
+            state: "COMPLETED".into(),
+        };
+        assert_eq!(
+            evaluate_sta_connectivity(Some(&ok), Some(ip_out), None, None),
+            Some(std::net::Ipv4Addr::new(192, 168, 2, 72))
+        );
+
+        // wpa_cli недоступен: проверяем operstate + carrier
+        let unsupported = WifiStatus::default();
+        assert_eq!(
+            evaluate_sta_connectivity(Some(&unsupported), Some(ip_out), Some("down"), Some("0")),
+            None
+        );
+        assert_eq!(
+            evaluate_sta_connectivity(Some(&unsupported), Some(ip_out), Some("up\n"), Some("1\n")),
+            Some(std::net::Ipv4Addr::new(192, 168, 2, 72))
+        );
+    }
+}

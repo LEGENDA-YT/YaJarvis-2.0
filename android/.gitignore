@@ -1,0 +1,15 @@
+.gradle/
+.kotlin/
+**/build/
+local.properties
+local-backend/runtime/
+*.jks
+*.keystore
+private/
+.DS_Store
+*.apk
+backend/certs/
+backend/firmware/
+backend/log/
+backend/run/
+backend/**/__pycache__/

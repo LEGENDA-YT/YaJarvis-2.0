@@ -1,0 +1,145 @@
+.field {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 18px;
+}
+
+.field label {
+  color: #d5d1df;
+  font-size: 15px;
+}
+
+.tzAttention {
+  border-color: var(--bad);
+  box-shadow: 0 0 0 3px #fa8e8e26;
+}
+
+.tzSuggest {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  width: 100%;
+  min-height: 38px;
+  padding: 8px 12px;
+  border: 1px solid #f77b2c55;
+  border-radius: 10px;
+  background: #f77b2c14;
+  color: #ffd5ba;
+  font-size: 13.5px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  transition: background .15s, border-color .15s;
+}
+
+.tzSuggest:hover:not(:disabled) {
+  background: #f77b2c24;
+  border-color: var(--acc);
+}
+
+.tzSuggest:disabled {
+  opacity: .5;
+  cursor: default;
+}
+
+.tzTime {
+  color: var(--ok);
+  font-size: 13px;
+}
+
+.utcWarn {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid #fa8e8e55;
+  border-radius: 12px;
+  background: #fa8e8e14;
+  color: #ffd7d7;
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+.utcCheck {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  color: var(--fg);
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.utcCheck input {
+  width: 18px;
+  height: 18px;
+  min-height: 0;
+  margin-top: 2px;
+  padding: 0;
+  flex: none;
+  accent-color: var(--acc);
+  cursor: pointer;
+}
+
+.passwordRow {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.error {
+  margin-top: 10px;
+  color: var(--bad);
+  font-size: 14px;
+}
+
+.backupBtn {
+  position: relative;
+  width: 100%;
+  justify-content: flex-start;
+  font-size: 14.5px;
+}
+
+.backupBtn input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: inherit;
+}
+
+.backupBox {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 48px;
+  padding: 6px 8px 6px 14px;
+  border: 1px solid #48cb8b40;
+  border-radius: 12px;
+  background: #48cb8b10;
+  color: var(--fg);
+  font-size: 14px;
+}
+
+.backupBox :global(.btn.ghost) {
+  min-height: 36px;
+  padding: 6px 12px;
+  font-size: 13.5px;
+}
+
+@media (max-height: 760px) and (min-width: 801px) {
+  .field {
+    margin-bottom: 14px;
+  }
+}
+
+@media (max-width: 800px) {
+  form.body {
+    padding-block: 16px;
+  }
+
+  .field {
+    margin-bottom: 12px;
+  }
+}

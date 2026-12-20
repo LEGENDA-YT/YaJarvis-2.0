@@ -1,0 +1,133 @@
+{
+  "api": 1,
+  "plugins": [
+    {
+      "id": "weather",
+      "category": "info",
+      "name": "Погода",
+      "kind": "lua",
+      "version": "1.2.0",
+      "icon": "cloud",
+      "recommended": true,
+      "description": "Погода сейчас и на три дня по Open-Meteo, без ключей."
+    },
+    {
+      "id": "currency",
+      "category": "info",
+      "name": "Курсы валют",
+      "kind": "lua",
+      "version": "1.1.0",
+      "icon": "bolt",
+      "description": "Официальные курсы ЦБ РФ или Нацбанка Беларуси и пересчёт сумм."
+    },
+    {
+      "id": "dice",
+      "category": "fun",
+      "name": "Монетка и кубик",
+      "kind": "lua",
+      "version": "1.1.0",
+      "icon": "puzzle",
+      "description": "Подбросить монетку, бросить кубик, случайное число. Пример простого плагина."
+    },
+    {
+      "id": "homeassistant",
+      "kind": "rust",
+      "category": "home",
+      "name": "Home Assistant",
+      "version": "1.2.2",
+      "icon": "home",
+      "description": "Управление устройствами Home Assistant и уборка выбранных комнат.",
+      "min_core": "0.10.0"
+    },
+    {
+      "id": "vosk",
+      "kind": "rust",
+      "category": "home",
+      "name": "Быстрые фразы (Vosk)",
+      "version": "1.0.1",
+      "icon": "mic",
+      "description": "«Джарвис, включи пылесос» — сценарий Home Assistant запускается сразу, не дожидаясь ИИ. Фразы слушает Vosk у вас дома.",
+      "min_core": "0.10.29"
+    },
+    {
+      "id": "yandexhome",
+      "kind": "lua",
+      "category": "home",
+      "name": "Яндекс Умный дом",
+      "version": "1.2.0",
+      "icon": "home",
+      "description": "Управление Яндекс Умным домом и чтение показаний устройств с единицами и временем обновления.",
+      "min_core": "0.10.0"
+    },
+    {
+      "id": "smartlife",
+      "kind": "rust",
+      "category": "home",
+      "name": "Smart Life",
+      "version": "1.0.2",
+      "icon": "home",
+      "description": "Устройства и команды Smart Life (Tuya) через облако и домашнюю сеть.",
+      "min_core": "0.10.0"
+    },
+    {
+      "id": "xiaomi",
+      "kind": "rust",
+      "category": "home",
+      "name": "Xiaomi Home",
+      "version": "1.0.3",
+      "icon": "home",
+      "description": "Устройства Xiaomi Home, свойства и действия MIoT.",
+      "min_core": "0.10.0"
+    },
+    {
+      "id": "vpn",
+      "kind": "rust",
+      "category": "system",
+      "name": "VPN",
+      "version": "0.3.9",
+      "icon": "shield",
+      "description": "Подключение по ссылке VLESS или через прокси SOCKS5 / HTTP / HTTPS для выбранных сервисов.",
+      "min_core": "0.10.0"
+    },
+    {
+      "id": "youtube",
+      "kind": "rust",
+      "category": "media",
+      "name": "YouTube",
+      "version": "1.1.7",
+      "icon": "music",
+      "description": "Поиск и воспроизведение YouTube, очередь, история, лайки, плейлисты и вход в аккаунт.",
+      "min_core": "0.10.0"
+    },
+    {
+      "id": "yandex-music",
+      "kind": "lua",
+      "category": "media",
+      "name": "Яндекс Музыка",
+      "version": "1.0.2",
+      "icon": "music",
+      "description": "Поиск треков, «Моя волна», «Мне нравится» и плейлисты Яндекс Музыки напрямую без Алисы.",
+      "min_core": "0.10.35"
+    },
+    {
+      "id": "training",
+      "kind": "rust",
+      "category": "system",
+      "name": "Обучение слова",
+      "version": "1.4.1",
+      "icon": "mic",
+      "description": "Смена фразы активации, голосовая и ручная разметка срабатываний, обучение и экспорт примеров.",
+      "min_core": "0.10.0"
+    },
+    {
+      "id": "telegram",
+      "kind": "lua",
+      "category": "assistant",
+      "name": "Telegram-бот",
+      "version": "1.0.1",
+      "icon": "voice",
+      "description": "Общение с Джарвисом в Telegram текстом и голосовыми сообщениями (ГС) с выполнением действий на колонке и отправкой сообщений с неё.",
+      "min_core": "0.10.26"
+    }
+  ]
+}
