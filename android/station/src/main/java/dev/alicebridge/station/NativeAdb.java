@@ -18,11 +18,11 @@ public final class NativeAdb implements AutoCloseable {
     private final Context context;
     private final File binary, home, temporary;
     private final String serverSocket;
-    private boolean started;
-    private String target = "";
-    private int yamForwardPort;
-    private int rootForwardPort;
-    private String yamForwardTarget = "";
+    private volatile boolean started;
+    private volatile String target = "";
+    private volatile int yamForwardPort;
+    private volatile int rootForwardPort;
+    private volatile String yamForwardTarget = "";
 
     public String target() {
         return target;
@@ -38,7 +38,8 @@ public final class NativeAdb implements AutoCloseable {
 
     public NativeAdb(Context context) {
         this.scopeState = StationContext.require(context);
-        this.context = context;
+        Context app = context.getApplicationContext();
+        this.context = app != null ? app : context;
         binary = new File(context.getApplicationInfo().nativeLibraryDir, "libadb.so");
         home = new File(context.getFilesDir(), "v2-adb");
         temporary = new File(context.getCacheDir(), "v2-adb");
@@ -78,7 +79,14 @@ public final class NativeAdb implements AutoCloseable {
                         new String(Streams.readBounded(in, 32768), StandardCharsets.UTF_8).trim());
             }
         } finally {
-            if (process != null && process.isAlive()) process.destroyForcibly();
+            if (process != null && process.isAlive()) {
+                process.destroyForcibly();
+                try {
+                    process.waitFor(500, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
             if (!output.delete()) android.util.Log.w("AliceBridge", "ADB temporary output remains");
         }
     }
@@ -381,7 +389,7 @@ fi
      */
     public String diagnosticSnapshot() throws IOException, InterruptedException {
         StringBuilder report = new StringBuilder("Время: " + System.currentTimeMillis() + "\n");
-        if (!new File(context.getFilesDir(), "adb-server.sock").exists())
+        if (!new File(home, "server.sock").exists())
             return report + "Собственный ADB-сервер не запущен.\n";
         for (String[] args :
                 new String[][] {{"version"}, {"devices", "-l"}, {"forward", "--list"}}) {

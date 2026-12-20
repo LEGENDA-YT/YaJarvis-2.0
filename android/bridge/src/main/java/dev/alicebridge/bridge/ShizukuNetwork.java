@@ -16,14 +16,14 @@ import rikka.shizuku.Shizuku;
 public final class ShizukuNetwork implements AutoCloseable {
     public static volatile String lastStatus = "{\"status\":\"not-started\"}";
     private final Context context;
-    private IShizukuNetwork remote;
+    private volatile IShizukuNetwork remote;
     private ParcelFileDescriptor tun;
     private HotspotSocks socks;
     private TunPacketBridge packets;
     private Network physical;
     private long physicalLostAt;
     private int physicalSwitches;
-    private boolean bound;
+    private volatile boolean bound;
     private volatile String bindError = "";
     private final IBinder lifetime = new Binder();
     private final CountDownLatch connected = new CountDownLatch(1);
@@ -41,7 +41,8 @@ public final class ShizukuNetwork implements AutoCloseable {
             };
 
     public ShizukuNetwork(Context context) {
-        this.context = context;
+        Context app = context.getApplicationContext();
+        this.context = app != null ? app : context;
         args =
                 new Shizuku.UserServiceArgs(new ComponentName(context, ShizukuNetworkService.class))
                         .daemon(false)
@@ -72,84 +73,102 @@ public final class ShizukuNetwork implements AutoCloseable {
         if (!permitted())
             throw new IOException("Запустите Shizuku и разрешите доступ AliceBridge в инструкции");
         ConnectivityManager cm = context.getSystemService(ConnectivityManager.class);
+        if (cm == null) throw new IOException("Служба ConnectivityManager недоступна на устройстве");
         physical = cm.getActiveNetwork();
         NetworkCapabilities caps = cm.getNetworkCapabilities(physical);
         if (!usable(caps))
             throw new IOException("Нужно активное интернет-соединение без другого VPN на телефоне");
-        new Handler(Looper.getMainLooper())
-                .post(
-                        () -> {
-                            try {
-                                bound = true;
-                                Shizuku.bindUserService(args, connection);
-                            } catch (Exception e) {
-                                bindError = e.getClass().getSimpleName() + ": " + e.getMessage();
-                                connected.countDown();
-                            }
-                        });
-        if (!connected.await(15, TimeUnit.SECONDS) || remote == null)
-            throw new IOException(
-                    "Не удалось запустить UserService Shizuku. "
-                            + bindError
-                            + " Проверьте журнал менеджера. На MediaTek попробуйте форк с"
-                            + " исправлением UserService.");
-        tun = remote.prepare(resolver, lifetime);
-        if (tun == null) throw new IOException("Shizuku не вернул TUN");
-        String user = UUID.randomUUID().toString(), pass = UUID.randomUUID().toString();
-        socks = new HotspotSocks(context, physical, resolver, user, pass);
-        socks.start();
-        File config = new File(context.getCacheDir(), "shizuku-tunnel.yml");
-        String yaml =
-                "tunnel:\n"
-                        + "  offload:\n"
-                        + "    tso: false\n"
-                        + "    uso: false\n"
-                        + "    jumbo: false\n"
-                        + "  mtu: 1500\n"
-                        + "  ipv4: 198.18.77.1\n"
-                        + "  icmp: 'reply'\n"
-                        + "socks5:\n"
-                        + "  address: 127.0.0.1\n"
-                        + "  port: "
-                        + socks.port()
-                        + "\n  username: '"
-                        + user
-                        + "'\n  password: '"
-                        + pass
-                        + "'\n  udp: 'udp'\nmisc:\n  max-session-count: 256\n  log-level: warn\n";
-        try (FileOutputStream out = new FileOutputStream(config)) {
-            out.write(yaml.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        try {
+            new Handler(Looper.getMainLooper())
+                    .post(
+                            () -> {
+                                try {
+                                    bound = true;
+                                    Shizuku.bindUserService(args, connection);
+                                } catch (Exception e) {
+                                    bindError = e.getClass().getSimpleName() + ": " + e.getMessage();
+                                    connected.countDown();
+                                }
+                            });
+            if (!connected.await(15, TimeUnit.SECONDS) || remote == null)
+                throw new IOException(
+                        "Не удалось запустить UserService Shizuku. "
+                                + bindError
+                                + " Проверьте журнал менеджера. На MediaTek попробуйте форк с"
+                                + " исправлением UserService.");
+            IShizukuNetwork service = remote;
+            if (service == null) throw new IOException("Служба Shizuku отключена");
+            tun = service.prepare(resolver, lifetime);
+            if (tun == null) throw new IOException("Shizuku не вернул TUN");
+            String user = UUID.randomUUID().toString(), pass = UUID.randomUUID().toString();
+            socks = new HotspotSocks(context, physical, resolver, user, pass);
+            socks.start();
+            File config = new File(context.getCacheDir(), "shizuku-tunnel.yml");
+            String yaml =
+                    "tunnel:\n"
+                            + "  offload:\n"
+                            + "    tso: false\n"
+                            + "    uso: false\n"
+                            + "    jumbo: false\n"
+                            + "  mtu: 1500\n"
+                            + "  ipv4: 198.18.77.1\n"
+                            + "  icmp: 'reply'\n"
+                            + "socks5:\n"
+                            + "  address: 127.0.0.1\n"
+                            + "  port: "
+                            + socks.port()
+                            + "\n  username: '"
+                            + user
+                            + "'\n  password: '"
+                            + pass
+                            + "'\n  udp: 'udp'\nmisc:\n  max-session-count: 256\n  log-level: warn\n";
+            try (FileOutputStream out = new FileOutputStream(config)) {
+                out.write(yaml.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+            packets = new TunPacketBridge(context, tun);
+            packets.start();
+            if (!TProxyService.TProxyStartService(config.getAbsolutePath(), packets.fd()))
+                throw new IOException("Не удалось запустить HEV TUN");
+            Thread.sleep(150);
+            if (!TProxyService.TProxyIsRunning())
+                throw new IOException("HEV завершился при запуске");
+        } catch (Throwable failure) {
+            close();
+            if (failure instanceof Exception) throw (Exception) failure;
+            throw new IOException("Ошибка запуска Shizuku TUN", failure);
         }
-        packets = new TunPacketBridge(context, tun);
-        packets.start();
-        if (!TProxyService.TProxyStartService(config.getAbsolutePath(), packets.fd()))
-            throw new IOException("Не удалось запустить HEV TUN");
-        Thread.sleep(150);
-        if (!TProxyService.TProxyIsRunning()) throw new IOException("HEV завершился при запуске");
     }
 
     public String startHotspot(String ssid, String password) throws Exception {
-        return new JSONObject(remote.startHotspot(ssid, password)).getString("interface");
+        IShizukuNetwork service = remote;
+        if (service == null) throw new IOException("Служба Shizuku не подключена");
+        return new JSONObject(service.startHotspot(ssid, password)).getString("interface");
     }
 
     public String restartHome() throws Exception {
-        if (remote == null) throw new IOException("Служба Shizuku не подключена");
-        return remote.restartHome();
+        IShizukuNetwork service = remote;
+        if (service == null) throw new IOException("Служба Shizuku не подключена");
+        return service.restartHome();
     }
 
     public String probe() throws Exception {
-        return remote.probe();
+        IShizukuNetwork service = remote;
+        if (service == null) throw new IOException("Служба Shizuku не подключена");
+        return service.probe();
     }
 
     public String neighbors(String iface) throws Exception {
         check();
-        return remote.neighbors(iface);
+        IShizukuNetwork service = remote;
+        if (service == null) throw new IOException("Служба Shizuku не подключена");
+        return service.neighbors(iface);
     }
 
     public void check() throws Exception {
-        if (remote == null || !remote.asBinder().isBinderAlive())
+        IShizukuNetwork service = remote;
+        if (service == null || !service.asBinder().isBinderAlive())
             throw new IOException("Shizuku отключён. Запустите его заново");
-        JSONObject serviceState = new JSONObject(remote.status());
+        JSONObject serviceState = new JSONObject(service.status());
         if (!serviceState.optString("error").isEmpty()) {
             lastStatus =
                     serviceState
@@ -161,12 +180,14 @@ public final class ShizukuNetwork implements AutoCloseable {
         if (!TProxyService.TProxyIsRunning())
             throw new IOException("Сетевой движок Shizuku остановился");
         ConnectivityManager cm = context.getSystemService(ConnectivityManager.class);
+        if (cm == null) throw new IOException("Служба ConnectivityManager недоступна на устройстве");
         Network current = cm.getActiveNetwork();
         NetworkCapabilities caps = current == null ? null : cm.getNetworkCapabilities(current);
         if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN))
             throw new IOException("Отключите VPN на телефоне для режима Shizuku");
+        HotspotSocks localSocks = socks;
         if (current != null && usable(caps) && !current.equals(physical)) {
-            socks.updatePhysical(current);
+            if (localSocks != null) localSocks.updatePhysical(current);
             physical = current;
             physicalLostAt = 0;
             physicalSwitches++;
@@ -198,10 +219,10 @@ public final class ShizukuNetwork implements AutoCloseable {
             long end = SystemClock.elapsedRealtime() + 4000;
             do {
                 Thread.sleep(200);
-                state = new JSONObject(remote.status());
+                state = new JSONObject(service.status());
             } while (state.optBoolean("route_pending") && SystemClock.elapsedRealtime() < end);
             if (state.optBoolean("ready")) {
-                JSONObject proof = new JSONObject(remote.probe());
+                JSONObject proof = new JSONObject(service.probe());
                 if (!"HTTP/1.1 204 No Content".equals(proof.optString("http")))
                     throw new IOException("После восстановления маршрута не подтверждён HTTP 204");
                 BridgeEvents.log(
@@ -216,7 +237,11 @@ public final class ShizukuNetwork implements AutoCloseable {
                 state.put("physical_network", String.valueOf(physical))
                         .put("physical_available", available)
                         .put("physical_switches", physicalSwitches)
-                        .put("socks", new JSONObject(socks.snapshot()))
+                        .put(
+                                "socks",
+                                localSocks == null
+                                        ? new JSONObject()
+                                        : new JSONObject(localSocks.snapshot()))
                         .put("native_running", TProxyService.TProxyIsRunning())
                         .put("packets", packets == null ? new JSONObject() : packets.snapshot())
                         .toString();
@@ -236,9 +261,11 @@ public final class ShizukuNetwork implements AutoCloseable {
     @Override
     public void close() {
         // Stop the downstream first; do not leave a hotspot using a physical fallback upstream.
-        if (remote != null)
+        IShizukuNetwork service = remote;
+        remote = null;
+        if (service != null)
             try {
-                remote.stop();
+                service.stop();
             } catch (Exception ignored) {
             }
         try {

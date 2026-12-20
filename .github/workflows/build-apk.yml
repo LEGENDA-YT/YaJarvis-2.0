@@ -1,0 +1,64 @@
+name: Build YaJarvis-2.0 APK (Stage 2A - Android)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android-apk:
+    name: Android Lint, Tests & APK (arm64-v8a, API 29-35)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          log-accepted-android-sdk-licenses: "false"
+          packages: "platform-tools platforms;android-35 build-tools;34.0.0 build-tools;35.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure gradlew executable
+        run: chmod +x gradlew
+
+      - name: Code style check (ktlint + spotless, diagnostic)
+        continue-on-error: true
+        run: ./gradlew ktlintCheck spotlessCheck --continue
+
+      - name: Unit tests
+        run: ./gradlew test
+
+      - name: Build Debug & Release APK
+        run: ./gradlew assembleDebug assembleRelease
+
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: YaJarvis-2.0-stage2a-arm64-debug
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Upload Release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: YaJarvis-2.0-stage2a-arm64-release
+          path: android/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error

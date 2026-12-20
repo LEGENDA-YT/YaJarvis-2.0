@@ -88,15 +88,19 @@ public final class TerminalActivity extends Activity {
         LinearLayout root = root(this, "Терминал", this::finish);
         root.setOnApplyWindowInsetsListener(
                 (v, insets) -> {
-                    android.graphics.Insets bars =
-                            insets.getInsets(
-                                    WindowInsets.Type.systemBars()
-                                            | WindowInsets.Type.displayCutout());
-                    v.setPadding(
-                            bars.left,
-                            bars.top + dp(this, 10),
-                            bars.right,
-                            bars.bottom + dp(this, 8));
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        android.graphics.Insets bars =
+                                insets.getInsets(
+                                        WindowInsets.Type.systemBars()
+                                                | WindowInsets.Type.displayCutout());
+                        v.setPadding(
+                                bars.left,
+                                bars.top + dp(this, 10),
+                                bars.right,
+                                bars.bottom + dp(this, 8));
+                    } else {
+                        applyLegacyInsets(v, insets);
+                    }
                     return insets;
                 });
         root.getChildAt(0).setPadding(dp(this, 16), 0, dp(this, 16), 0);
@@ -181,6 +185,15 @@ public final class TerminalActivity extends Activity {
         web.loadUrl(PAGE);
     }
 
+    @SuppressWarnings("deprecation")
+    private void applyLegacyInsets(View v, WindowInsets insets) {
+        v.setPadding(
+                insets.getSystemWindowInsetLeft(),
+                insets.getSystemWindowInsetTop() + dp(this, 10),
+                insets.getSystemWindowInsetRight(),
+                insets.getSystemWindowInsetBottom() + dp(this, 8));
+    }
+
     private void addAction(LinearLayout row, String title, Runnable click) {
         TextView b = button(this, title, click, false);
         b.setTextSize(12);
@@ -217,16 +230,19 @@ public final class TerminalActivity extends Activity {
         int attempt = generation.incrementAndGet();
         stopProcess();
         status.setText(host + " · подключаем PTY…");
-        reader.execute(
-                () -> {
-                    java.lang.Process local = null;
-                    NativeAdb adb = tools.state.adbClient;
-                    String id = UUID.randomUUID().toString().replace("-", "");
-                    try {
-                        if (!tools.state.adbConnected
-                                || !host.equals(tools.state.station)
-                                || tools.state.stopRequested)
-                            throw new IOException("Соединение с колонкой завершено");
+        if (reader.isShutdown()) return;
+        try {
+            reader.execute(
+                    () -> {
+                        java.lang.Process local = null;
+                        NativeAdb adb = tools == null ? null : tools.state.adbClient;
+                        String id = UUID.randomUUID().toString().replace("-", "");
+                        try {
+                            if (adb == null
+                                    || !tools.state.adbConnected
+                                    || !host.equals(tools.state.station)
+                                    || tools.state.stopRequested)
+                                throw new IOException("Соединение с колонкой завершено");
                         if (!yamPackage.isEmpty()) {
                             initial = tools.yamTerminal(yamPackage);
                         }
@@ -304,29 +320,36 @@ public final class TerminalActivity extends Activity {
                             client = null;
                             token = "";
                         }
-                        try {
-                            adb.shell(TerminalCommands.cleanup(id));
-                        } catch (Exception ignored) {
+                        if (adb != null) {
+                            try {
+                                adb.shell(TerminalCommands.cleanup(id));
+                            } catch (Exception ignored) {
+                            }
                         }
                     }
                 });
+        } catch (RejectedExecutionException ignored) {
+        }
     }
 
     private void send(String data) {
-        if (disposed || data.length() > 65536) return;
-        writer.execute(
-                () -> {
-                    try {
-                        synchronized (inputLock) {
-                            OutputStream out = input;
-                            if (out != null) {
-                                out.write(data.getBytes(StandardCharsets.UTF_8));
-                                out.flush();
+        if (disposed || data == null || data.length() > 65536 || writer.isShutdown()) return;
+        try {
+            writer.execute(
+                    () -> {
+                        try {
+                            synchronized (inputLock) {
+                                OutputStream out = input;
+                                if (out != null) {
+                                    out.write(data.getBytes(StandardCharsets.UTF_8));
+                                    out.flush();
+                                }
                             }
+                        } catch (IOException ignored) {
                         }
-                    } catch (IOException ignored) {
-                    }
-                });
+                    });
+        } catch (RejectedExecutionException ignored) {
+        }
     }
 
     private void stopProcess() {
@@ -439,7 +462,12 @@ public final class TerminalActivity extends Activity {
 
     private final Runnable resizeDispatch =
             () -> {
-                if (!disposed) control.execute(resizeTask);
+                if (!disposed && !control.isShutdown()) {
+                    try {
+                        control.execute(resizeTask);
+                    } catch (RejectedExecutionException ignored) {
+                    }
+                }
             };
 
     @Override
@@ -452,7 +480,15 @@ public final class TerminalActivity extends Activity {
         writer.shutdownNow();
         control.shutdownNow();
         if (web != null) {
+            ViewParent parent = web.getParent();
+            if (parent instanceof ViewGroup) {
+                ((ViewGroup) parent).removeView(web);
+            }
+            web.stopLoading();
+            web.setWebViewClient(new WebViewClient());
             web.removeJavascriptInterface("AndroidTerminal");
+            web.loadUrl("about:blank");
+            web.clearHistory();
             web.destroy();
             web = null;
         }

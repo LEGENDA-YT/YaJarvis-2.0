@@ -132,31 +132,45 @@ public final class SshClient {
                         "test -x /data/quasar/alicebridge-ssh/dropbear && test -f"
                                 + " /data/quasar/alicebridge-ssh/configured");
         if (!armv7 && existing.code() != 0) {
-            File archive = new File(context.getCacheDir(), "dropbear.yap");
-            URLConnection connection =
-                    new URL(
-                                    "https://raw.githubusercontent.com/nyakokitsu/yapkg/packages/packages/dropbear/2022.82.yap")
-                            .openConnection();
-            connection.setConnectTimeout(10000);
-            connection.setReadTimeout(30000);
-            byte[] data;
-            try (InputStream in = connection.getInputStream()) {
-                data = Streams.readBounded(in, 8 * 1024 * 1024);
+            File archive = File.createTempFile("dropbear-", ".yap", context.getCacheDir());
+            try {
+                HttpURLConnection connection =
+                        (HttpURLConnection)
+                                new URL(
+                                                "https://raw.githubusercontent.com/nyakokitsu/yapkg/packages/packages/dropbear/2022.82.yap")
+                                        .openConnection();
+                connection.setConnectTimeout(10000);
+                connection.setReadTimeout(30000);
+                byte[] data;
+                try {
+                    int code = connection.getResponseCode();
+                    if (code != 200) throw new IOException("Загрузка Dropbear: HTTP " + code);
+                    try (InputStream in = connection.getInputStream()) {
+                        data = Streams.readBounded(in, 8 * 1024 * 1024);
+                    }
+                } finally {
+                    connection.disconnect();
+                }
+                byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(data);
+                StringBuilder hex = new StringBuilder();
+                for (byte value : digest)
+                    hex.append(String.format(java.util.Locale.ROOT, "%02x", value & 255));
+                if (!hex.toString()
+                        .equals("59eb2c3e99596f0e39d550e0d80ee1194bd2cf4cfe85270b60c6e3dbc6bafb1c"))
+                    throw new IOException("Не совпал SHA256 Dropbear");
+                try (OutputStream out = new FileOutputStream(archive)) {
+                    out.write(data);
+                }
+                NativeAdb.Result prepare =
+                        adb.shell("mkdir -p /data/quasar/alicebridge-ssh/package");
+                if (prepare.code() != 0) throw new IOException(prepare.output());
+                NativeAdb.Result push =
+                        adb.push(archive, "/data/quasar/alicebridge-ssh/dropbear.yap");
+                if (push.code() != 0) throw new IOException(push.output());
+            } finally {
+                if (!archive.delete())
+                    android.util.Log.w("AliceBridge", "Temporary dropbear archive remains");
             }
-            byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(data);
-            StringBuilder hex = new StringBuilder();
-            for (byte value : digest)
-                hex.append(String.format(java.util.Locale.ROOT, "%02x", value & 255));
-            if (!hex.toString()
-                    .equals("59eb2c3e99596f0e39d550e0d80ee1194bd2cf4cfe85270b60c6e3dbc6bafb1c"))
-                throw new IOException("Не совпал SHA256 Dropbear");
-            try (OutputStream out = new FileOutputStream(archive)) {
-                out.write(data);
-            }
-            NativeAdb.Result prepare = adb.shell("mkdir -p /data/quasar/alicebridge-ssh/package");
-            if (prepare.code() != 0) throw new IOException(prepare.output());
-            NativeAdb.Result push = adb.push(archive, "/data/quasar/alicebridge-ssh/dropbear.yap");
-            if (push.code() != 0) throw new IOException(push.output());
             NativeAdb.Result unpack =
                     adb.shell(
                             "set -e\n"

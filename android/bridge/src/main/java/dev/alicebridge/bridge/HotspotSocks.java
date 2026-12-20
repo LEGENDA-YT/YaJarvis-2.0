@@ -51,7 +51,8 @@ public final class HotspotSocks implements AutoCloseable {
     public HotspotSocks(
             Context context, Network physical, String resolver, String user, String password)
             throws IOException {
-        this.context = context;
+        Context app = context == null ? null : context.getApplicationContext();
+        this.context = app != null ? app : context;
         this.physical = physical;
         this.resolver = resolver;
         this.user = user;
@@ -76,7 +77,8 @@ public final class HotspotSocks implements AutoCloseable {
     }
 
     public void start() {
-        new Thread(
+        Thread acceptThread =
+                new Thread(
                         () -> {
                             while (!closed)
                                 try {
@@ -96,8 +98,9 @@ public final class HotspotSocks implements AutoCloseable {
                                     if (!closed) break;
                                 }
                         },
-                        "shizuku-socks")
-                .start();
+                        "shizuku-socks");
+        acceptThread.setDaemon(true);
+        acceptThread.start();
     }
 
     public Map<String, Object> snapshot() {
@@ -277,10 +280,12 @@ public final class HotspotSocks implements AutoCloseable {
                         pumps.submit(
                                 () -> {
                                     SocketAddress peer = null;
+                                    byte[] rxBuf = new byte[65535];
+                                    DatagramPacket packet =
+                                            new DatagramPacket(rxBuf, rxBuf.length);
                                     while (!closed && !relay.isClosed())
                                         try {
-                                            DatagramPacket packet =
-                                                    new DatagramPacket(new byte[65535], 65535);
+                                            packet.setLength(rxBuf.length);
                                             relay.receive(packet);
                                             if (!packet.getAddress().isLoopbackAddress()) continue;
                                             if (peer == null) peer = packet.getSocketAddress();

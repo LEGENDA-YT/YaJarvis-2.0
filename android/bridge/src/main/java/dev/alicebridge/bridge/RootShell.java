@@ -31,7 +31,14 @@ public final class RootShell {
                         new String(Streams.readBounded(in, 64000), StandardCharsets.UTF_8).trim());
             }
         } finally {
-            if (p != null && p.isAlive()) p.destroyForcibly();
+            if (p != null && p.isAlive()) {
+                p.destroyForcibly();
+                try {
+                    p.waitFor(500, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
             if (!log.delete()) android.util.Log.w("AliceBridge", "Temporary root log not removed");
         }
     }
@@ -41,6 +48,7 @@ public final class RootShell {
     }
 
     public static void validateIpv4(String ip) {
+        if (ip == null) throw new IllegalArgumentException("Нужен IPv4-адрес");
         String[] parts = ip.split("\\.", -1);
         if (parts.length != 4) throw new IllegalArgumentException("Нужен IPv4-адрес");
         for (String p : parts) {
@@ -50,7 +58,7 @@ public final class RootShell {
     }
 
     public static void validateInterface(String iface) {
-        if (!iface.matches("[a-zA-Z0-9_.-]{1,15}"))
+        if (iface == null || !iface.matches("[a-zA-Z0-9_.-]{1,15}"))
             throw new IllegalArgumentException("Неверный сетевой интерфейс");
     }
 

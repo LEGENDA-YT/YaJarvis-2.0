@@ -11,13 +11,19 @@ import org.json.*;
 /** The APK contains the public signing key and installer client, never the daemon executable. */
 public final class AgentClient {
     public static final String BASE = "/data/quasar/alicebridge-agent", BINARY = BASE + "/agent";
-    private static final String SERVER = "http://78.24.223.83/agent/";
+    private static final String DEFAULT_SERVER = "http://78.24.223.83/agent/";
     private final StationState state;
-    private AgentRelease latest;
-    private long checked;
+    private final String serverBase;
+    private volatile AgentRelease latest;
+    private volatile long checked;
 
     AgentClient(StationState state) {
+        this(state, DEFAULT_SERVER);
+    }
+
+    AgentClient(StationState state, String serverBase) {
         this.state = state;
+        this.serverBase = serverBase.endsWith("/") ? serverBase : serverBase + "/";
     }
 
     public boolean supported() {
@@ -113,7 +119,7 @@ public final class AgentClient {
     private AgentRelease release(boolean force) throws Exception {
         if (!force && latest != null && System.currentTimeMillis() - checked < 300000)
             return latest;
-        byte[] data = download(SERVER + "manifest.json", 65536);
+        byte[] data = download(serverBase + "manifest.json", 65536);
         byte[] key;
         try (InputStream input = state.context.getAssets().open("agent/signing-public.der")) {
             key = Streams.readBounded(input, 4096);
@@ -136,7 +142,7 @@ public final class AgentClient {
         JSONObject a = r.artifact(arch());
         state.yseOperation =
                 "Скачиваем подписанный AliceBridge Agent " + r.payload.getString("version");
-        byte[] data = download(SERVER + a.getString("file"), 32 * 1024 * 1024);
+        byte[] data = download(serverBase + a.getString("file"), 32 * 1024 * 1024);
         if (data.length != a.getLong("size") || !sha(data).equals(a.getString("sha256")))
             throw new IOException("Размер или SHA-256 службы не совпал; установка отменена");
         if (Station1Plan.matches(state.stationInfo))
@@ -316,19 +322,35 @@ public final class AgentClient {
     }
 
     private static byte[] download(String url, int max) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(6000);
-        c.setReadTimeout(20000);
-        c.setInstanceFollowRedirects(false);
-        try {
-            if (c.getResponseCode() != 200)
-                throw new IOException("Загрузка службы: HTTP " + c.getResponseCode());
-            try (InputStream in = c.getInputStream()) {
-                return Streams.readBounded(in, max);
+        IOException last = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+            c.setConnectTimeout(6000);
+            c.setReadTimeout(20000);
+            c.setInstanceFollowRedirects(false);
+            try {
+                int code = c.getResponseCode();
+                if (code != 200)
+                    throw new IOException("Загрузка службы: HTTP " + code);
+                try (InputStream in = c.getInputStream()) {
+                    return Streams.readBounded(in, max);
+                }
+            } catch (IOException e) {
+                last = e;
+                if (Thread.currentThread().isInterrupted()) throw e;
+                if (attempt < 2) {
+                    try {
+                        Thread.sleep(500L * (1L << attempt));
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("Загрузка службы прервана", ie);
+                    }
+                }
+            } finally {
+                c.disconnect();
             }
-        } finally {
-            c.disconnect();
         }
+        throw last != null ? last : new IOException("Не удалось загрузить файл службы");
     }
 
     private static String sha(byte[] bytes) throws Exception {

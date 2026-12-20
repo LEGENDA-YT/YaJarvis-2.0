@@ -28,6 +28,7 @@ public final class ShizukuNetworkService extends IShizukuNetwork.Stub {
     private volatile String previousUpstream = "";
     private String testName = "", dnsResolver = "";
     private IBinder owner;
+    private final java.security.SecureRandom random = new java.security.SecureRandom();
     private final IBinder.DeathRecipient ownerDeath =
             () -> {
                 stop();
@@ -387,20 +388,37 @@ public final class ShizukuNetworkService extends IShizukuNetwork.Stub {
     public String neighbors(String name) {
         if (!name.equals(iface) || !name.matches("[a-zA-Z0-9_.-]{1,32}"))
             throw new SecurityException("Unknown hotspot interface");
+        java.lang.Process p = null;
         try {
-            java.lang.Process p =
+            p =
                     new ProcessBuilder("/system/bin/ip", "-4", "neigh", "show", "dev", name)
                             .redirectErrorStream(true)
                             .start();
+            final java.io.InputStream stream = p.getInputStream();
+            final byte[][] buf = new byte[1][];
+            Thread reader =
+                    new Thread(
+                            () -> {
+                                try {
+                                    buf[0] = Streams.readBounded(stream, 65536);
+                                } catch (Exception ignored) {
+                                }
+                            },
+                            "ab-neigh-read");
+            reader.setDaemon(true);
+            reader.start();
             if (!p.waitFor(3, TimeUnit.SECONDS)) {
                 p.destroyForcibly();
                 return "";
             }
-            return new String(
-                    Streams.readBounded(p.getInputStream(), 65536),
-                    java.nio.charset.StandardCharsets.UTF_8);
+            reader.join(500);
+            return buf[0] == null
+                    ? ""
+                    : new String(buf[0], java.nio.charset.StandardCharsets.UTF_8);
         } catch (Exception e) {
             return "";
+        } finally {
+            if (p != null && p.isAlive()) p.destroyForcibly();
         }
     }
 
@@ -459,13 +477,16 @@ public final class ShizukuNetworkService extends IShizukuNetwork.Stub {
         tun = null;
         testInterface = null;
         if (owner != null) {
-            owner.unlinkToDeath(ownerDeath, 0);
+            try {
+                owner.unlinkToDeath(ownerDeath, 0);
+            } catch (Exception ignored) {
+            }
             owner = null;
         }
     }
 
     private byte[] dnsProbe(String name, int type, boolean tcp) throws Exception {
-        byte[] query = DnsWire.query(name, type, new java.security.SecureRandom().nextInt(65536));
+        byte[] query = DnsWire.query(name, type, random.nextInt(65536));
         byte[] response;
         if (tcp)
             try (java.net.Socket socket = new java.net.Socket()) {

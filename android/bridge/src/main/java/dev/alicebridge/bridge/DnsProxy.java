@@ -11,6 +11,7 @@ public final class DnsProxy implements AutoCloseable {
     private final LocalNetwork network;
     private final InetAddress upstream;
     private final String gateway;
+    private final int upstreamPort;
     private final DatagramSocket udp;
     private final ServerSocket tcp;
     // Limit live sockets and queued queries to keep a malfunctioning client from exhausting the
@@ -26,16 +27,24 @@ public final class DnsProxy implements AutoCloseable {
     private volatile boolean closed;
 
     public DnsProxy(Context c, LocalNetwork network, String resolver) throws IOException {
-        context = c;
+        this(c, network, resolver, 5354, 53);
+    }
+
+    public DnsProxy(
+            Context c, LocalNetwork network, String resolver, int localPort, int upstreamPort)
+            throws IOException {
+        Context app = c == null ? null : c.getApplicationContext();
+        context = app != null ? app : c;
         this.network = network;
         this.gateway = network.gateway();
+        this.upstreamPort = upstreamPort;
         upstream = InetAddress.getByName(resolver);
         InetAddress local = InetAddress.getByName(this.gateway);
         udp = new DatagramSocket(null);
         tcp = new ServerSocket();
         try {
-            udp.bind(new InetSocketAddress(local, 5354));
-            tcp.bind(new InetSocketAddress(local, 5354));
+            udp.bind(new InetSocketAddress(local, localPort));
+            tcp.bind(new InetSocketAddress(local, localPort));
         } catch (IOException e) {
             udp.close();
             tcp.close();
@@ -44,16 +53,20 @@ public final class DnsProxy implements AutoCloseable {
     }
 
     public void start() {
-        new Thread(
+        Thread udpThread =
+                new Thread(
                         () -> {
+                            byte[] rxBuf = new byte[65535];
+                            DatagramPacket p = new DatagramPacket(rxBuf, rxBuf.length);
                             while (!closed) {
                                 try {
-                                    DatagramPacket p = new DatagramPacket(new byte[65535], 65535);
+                                    p.setLength(rxBuf.length);
                                     udp.receive(p);
                                     String source = p.getAddress().getHostAddress();
                                     if (!network.client(source) && !gateway.equals(source))
                                         continue;
                                     byte[] query = Arrays.copyOf(p.getData(), p.getLength());
+                                    SocketAddress replyTo = p.getSocketAddress();
                                     try {
                                         workers.execute(
                                                 () -> {
@@ -64,7 +77,7 @@ public final class DnsProxy implements AutoCloseable {
                                                                 new DatagramPacket(
                                                                         response,
                                                                         response.length,
-                                                                        p.getSocketAddress()));
+                                                                        replyTo));
                                                     } catch (IOException e) {
                                                         error(e);
                                                     }
@@ -80,9 +93,11 @@ public final class DnsProxy implements AutoCloseable {
                                 }
                             }
                         },
-                        "dns-udp")
-                .start();
-        new Thread(
+                        "dns-udp");
+        udpThread.setDaemon(true);
+        udpThread.start();
+        Thread tcpThread =
+                new Thread(
                         () -> {
                             while (!closed) {
                                 try {
@@ -127,8 +142,9 @@ public final class DnsProxy implements AutoCloseable {
                                 }
                             }
                         },
-                        "dns-tcp")
-                .start();
+                        "dns-tcp");
+        tcpThread.setDaemon(true);
+        tcpThread.start();
     }
 
     private byte[] exchange(byte[] query, boolean useTcp, String source) throws IOException {
@@ -202,7 +218,8 @@ public final class DnsProxy implements AutoCloseable {
                         + DnsWire.u16(query, 0)
                         + " · upstream="
                         + upstream.getHostAddress()
-                        + ":53"
+                        + ":"
+                        + upstreamPort
                         + " · query_bytes="
                         + query.length
                         + " · response_bytes="
@@ -224,7 +241,7 @@ public final class DnsProxy implements AutoCloseable {
 
     private byte[] exchangeUdp(byte[] query) throws IOException {
         try (DatagramSocket socket = new DatagramSocket()) {
-            socket.connect(upstream, 53);
+            socket.connect(upstream, upstreamPort);
             socket.setSoTimeout(2500);
             socket.send(new DatagramPacket(query, query.length));
             DatagramPacket result = new DatagramPacket(new byte[65535], 65535);
@@ -235,7 +252,7 @@ public final class DnsProxy implements AutoCloseable {
 
     private byte[] exchangeTcp(byte[] query) throws IOException {
         try (Socket socket = new Socket()) {
-            socket.connect(new InetSocketAddress(upstream, 53), 4000);
+            socket.connect(new InetSocketAddress(upstream, upstreamPort), 4000);
             socket.setSoTimeout(4000);
             DnsWire.writeFrame(socket.getOutputStream(), query);
             return DnsWire.readFrame(socket.getInputStream());
