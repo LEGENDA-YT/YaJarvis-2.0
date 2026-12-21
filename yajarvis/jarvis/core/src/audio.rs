@@ -5,7 +5,7 @@ use jarvis_dsp::audio::{Limiter, OUT_RATE, Upsampler, gain_pcm};
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, ChildStdin},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -14,6 +14,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(not(target_os = "android"))]
+use std::process::{Command, Stdio};
 
 pub const MIC_RATE: u32 = 16000;
 

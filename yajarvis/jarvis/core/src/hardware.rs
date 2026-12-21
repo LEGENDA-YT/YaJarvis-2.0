@@ -3,7 +3,9 @@
 #[cfg(not(target_os = "android"))]
 use std::sync::OnceLock;
 
-pub use jarvis_station::model::{Model, detect};
+pub use jarvis_station::model::Model;
+#[cfg(not(target_os = "android"))]
+pub use jarvis_station::model::detect;
 
 #[cfg(target_os = "android")]
 pub fn station_model() -> &'static Model {

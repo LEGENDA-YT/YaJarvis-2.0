@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 use std::path::Path;
 
 pub const DEFAULT_CTL_SOCKET: &str = "/tmp/jarvisd/vqe.ctl";
@@ -23,7 +23,7 @@ pub struct VqeStatus {
     pub muted: bool,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(all(unix, not(target_os = "android")), test))]
 pub(crate) fn elf_userland(path: &std::path::Path) -> Option<&'static str> {
     use std::io::Read;
     let mut header = [0u8; 20];
@@ -38,7 +38,7 @@ pub(crate) fn elf_userland(path: &std::path::Path) -> Option<&'static str> {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(all(unix, not(target_os = "android")), test))]
 pub(crate) fn detect_userland_in(paths: &[&std::path::Path]) -> Option<&'static str> {
     paths.iter().find_map(|p| elf_userland(p))
 }
@@ -159,7 +159,7 @@ pub fn ensure_station_helpers(data_dir: &std::path::Path) {
     let _ = data_dir;
 }
 
-#[cfg(any(unix, test))]
+#[cfg(any(all(unix, not(target_os = "android")), test))]
 fn verify_no_alice_ready_at(
     data_dir: &std::path::Path,
     expected_userland: Option<&str>,
@@ -196,7 +196,7 @@ fn verify_no_alice_ready_at(
 /// Проверяет готовность колонки к безопасному включению режима «Без Алисы».
 pub fn verify_no_alice_ready(data_dir: &std::path::Path) -> Result<(), String> {
     ensure_station_helpers(data_dir);
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "android")))]
     {
         #[cfg(target_os = "linux")]
         let expected = detect_station_userland(data_dir);
@@ -206,6 +206,11 @@ pub fn verify_no_alice_ready(data_dir: &std::path::Path) -> Result<(), String> {
             detect_userland_in(&[tap.as_path()])
         };
         verify_no_alice_ready_at(data_dir, expected)
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = data_dir;
+        Err("Режим без Алисы доступен только на Яндекс Станции".into())
     }
     #[cfg(not(unix))]
     {
@@ -221,7 +226,7 @@ pub fn ctl_path() -> std::path::PathBuf {
 }
 
 pub fn is_standalone_vqe() -> bool {
-    cfg!(unix) && ctl_path().exists()
+    cfg!(all(unix, not(target_os = "android"))) && ctl_path().exists()
 }
 
 pub fn parse_status(raw: &str) -> Option<VqeStatus> {
@@ -230,7 +235,7 @@ pub fn parse_status(raw: &str) -> Option<VqeStatus> {
     Some(s)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 fn send_only(payload: &Value) -> bool {
     use std::os::unix::net::UnixDatagram;
     let p = ctl_path();
@@ -244,12 +249,12 @@ fn send_only(payload: &Value) -> bool {
     sock.send_to(payload.to_string().as_bytes(), &p).is_ok()
 }
 
-#[cfg(not(unix))]
+#[cfg(any(not(unix), target_os = "android"))]
 fn send_only(_payload: &Value) -> bool {
     false
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 fn request(payload: &Value, timeout_ms: u64) -> Result<String, String> {
     use std::os::unix::net::UnixDatagram;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -278,7 +283,7 @@ fn request(payload: &Value, timeout_ms: u64) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&buf[..n]).into_owned())
 }
 
-#[cfg(not(unix))]
+#[cfg(any(not(unix), target_os = "android"))]
 fn request(_payload: &Value, _timeout_ms: u64) -> Result<String, String> {
     Err("vqe.ctl доступен только на колонке".into())
 }
