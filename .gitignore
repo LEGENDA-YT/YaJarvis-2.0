@@ -17,7 +17,8 @@ android/local.properties
 Thumbs.db
 
 # Local dumps, archives and secrets
-*.zip
+/*.zip
+!android/app/src/test/resources/firmware/*.zip
 dump_*.txt
 pack_*.ps1
 settings.json
