@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
@@ -16,6 +16,180 @@ use std::{
 };
 
 pub const MIC_RATE: u32 = 16000;
+
+#[cfg(target_os = "android")]
+mod android_bridge {
+    use super::*;
+
+    const MAX_OUT_SAMPLES: usize = 48_000 * 6;
+
+    struct OutState {
+        samples: VecDeque<i16>,
+        rate: u32,
+        generation: u64,
+        active: bool,
+        shutdown: bool,
+    }
+
+    struct OutHub {
+        state: Mutex<OutState>,
+        cv: Condvar,
+    }
+
+    fn out_hub() -> &'static OutHub {
+        static HUB: OnceLock<OutHub> = OnceLock::new();
+        HUB.get_or_init(|| OutHub {
+            state: Mutex::new(OutState {
+                samples: VecDeque::with_capacity(48_000),
+                rate: OUT_RATE as u32,
+                generation: 0,
+                active: false,
+                shutdown: false,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    static MIC_SLOT: OnceLock<Mutex<Option<(Arc<Mic>, Arc<RawMicBuf>)>>> = OnceLock::new();
+    static COMPANION_MODE: AtomicBool = AtomicBool::new(false);
+
+    fn mic_slot() -> &'static Mutex<Option<(Arc<Mic>, Arc<RawMicBuf>)>> {
+        MIC_SLOT.get_or_init(|| Mutex::new(None))
+    }
+
+    pub fn attach_mic(mic: Arc<Mic>, raw: Arc<RawMicBuf>) {
+        *mic_slot().lock().unwrap() = Some((mic, raw));
+        let mut st = out_hub().state.lock().unwrap();
+        st.shutdown = false;
+        out_hub().cv.notify_all();
+    }
+
+    pub fn detach_mic() {
+        *mic_slot().lock().unwrap() = None;
+        let mut st = out_hub().state.lock().unwrap();
+        st.shutdown = true;
+        st.active = false;
+        st.samples.clear();
+        out_hub().cv.notify_all();
+    }
+
+    pub fn set_companion_mode(companion: bool) {
+        COMPANION_MODE.store(companion, Ordering::Release);
+        if companion {
+            let mut st = out_hub().state.lock().unwrap();
+            st.samples.clear();
+            out_hub().cv.notify_all();
+        }
+    }
+
+    pub fn is_companion_mode() -> bool {
+        COMPANION_MODE.load(Ordering::Acquire)
+    }
+
+    pub fn push_mic_pcm(pcm: &[i16]) -> bool {
+        if pcm.is_empty() || is_companion_mode() {
+            return false;
+        }
+        let guard = mic_slot().lock().unwrap();
+        let Some((mic, raw)) = guard.as_ref() else {
+            return false;
+        };
+        raw.push(pcm);
+        mic.publish(pcm.to_vec());
+        true
+    }
+
+    pub fn start_playback(rate: u32, generation: u64) {
+        let mut st = out_hub().state.lock().unwrap();
+        st.samples.clear();
+        st.rate = rate.max(8000);
+        st.generation = generation;
+        st.active = true;
+        out_hub().cv.notify_all();
+    }
+
+    pub fn push_playback(pcm: &[i16], generation: u64) -> Result<(), &'static str> {
+        if is_companion_mode() {
+            return Ok(());
+        }
+        let mut st = out_hub().state.lock().unwrap();
+        if st.shutdown || !st.active || st.generation != generation {
+            return Err("плеер закрыт");
+        }
+        if st.samples.len() + pcm.len() > MAX_OUT_SAMPLES {
+            return Err("плеер не успевает");
+        }
+        st.samples.extend(pcm.iter().copied());
+        out_hub().cv.notify_all();
+        Ok(())
+    }
+
+    pub fn queued_bytes() -> usize {
+        out_hub().state.lock().unwrap().samples.len() * 2
+    }
+
+    pub fn stop_playback(generation: u64, flush: bool) {
+        let mut st = out_hub().state.lock().unwrap();
+        st.generation = generation;
+        st.active = false;
+        if flush {
+            st.samples.clear();
+        }
+        out_hub().cv.notify_all();
+    }
+
+    pub fn wait_drained(generation: u64, timeout: Duration, cancelled: impl Fn() -> bool) -> std::io::Result<()> {
+        let start = Instant::now();
+        let mut st = out_hub().state.lock().unwrap();
+        while !st.samples.is_empty() && !st.shutdown && !is_companion_mode() {
+            if cancelled() || st.generation != generation {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            let Some(rem) = timeout.checked_sub(start.elapsed()) else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "очередь звука Android не опустела вовремя",
+                ));
+            };
+            let wait = rem.min(Duration::from_millis(50));
+            let (next, _) = out_hub().cv.wait_timeout(st, wait).unwrap();
+            st = next;
+        }
+        st.active = false;
+        Ok(())
+    }
+
+    pub fn poll_playback(out: &mut [i16], timeout: Duration) -> Option<(usize, u32, u64)> {
+        let mut st = out_hub().state.lock().unwrap();
+        if st.shutdown {
+            return None;
+        }
+        if st.samples.is_empty() {
+            let (next, _) = out_hub().cv.wait_timeout(st, timeout).unwrap();
+            st = next;
+            if st.shutdown {
+                return None;
+            }
+        }
+        let count = st.samples.len().min(out.len());
+        for slot in out.iter_mut().take(count) {
+            *slot = st.samples.pop_front().unwrap();
+        }
+        if st.samples.is_empty() {
+            out_hub().cv.notify_all();
+        }
+        Some((count, st.rate, st.generation))
+    }
+}
+
+#[cfg(target_os = "android")]
+pub use android_bridge::{
+    attach_mic as android_attach_mic,
+    detach_mic as android_detach_mic,
+    poll_playback as android_poll_playback,
+    push_mic_pcm as android_push_mic_pcm,
+    set_companion_mode as android_set_companion_mode,
+};
 
 pub type Frame = Arc<[i16]>;
 
@@ -99,7 +273,14 @@ impl Mic {
             }
             return why_from_state(no_mic, no_alice, &maps, model_id, has_hifi_dsp);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "android")]
+        {
+            if android_bridge::is_companion_mode() {
+                return "режим компаньона: локальный микрофон смартфона отключён".into();
+            }
+            return "ожидание потока с микрофона Android (проверьте разрешение RECORD_AUDIO)".into();
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         String::new()
     }
 
@@ -144,6 +325,12 @@ impl Mic {
 
     /// Слушать сокет (в своём потоке): упал — повтор через 3 с.
     pub fn run(self: Arc<Self>) {
+        #[cfg(target_os = "android")]
+        {
+            let _ = self;
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
         thread::Builder::new()
             .name("mic".into())
             .stack_size(128 * 1024)
@@ -189,6 +376,7 @@ impl Mic {
 /// ×6,5 с ограничителем даёт речь около −8 дБ — чуть громче Алисы.
 const PLAY_GAIN: f64 = 6.5;
 
+#[cfg(not(target_os = "android"))]
 struct Playing {
     child: Child,
     queue: Option<SyncSender<Vec<u8>>>,
@@ -210,6 +398,21 @@ struct Playing {
     /// Уже писали в журнал, что голос отстаёт (сбрасывается, когда догнали).
     lag_noted: bool,
     /// Сколько секунд пауз выкинули, догоняя.
+    skipped: f64,
+}
+
+#[cfg(target_os = "android")]
+struct Playing {
+    generation: u64,
+    lim: Limiter,
+    up: Option<Upsampler>,
+    boost: f64,
+    direct: bool,
+    shaped: Vec<i16>,
+    up_buf: Vec<i16>,
+    out_bps: usize,
+    in_rate: usize,
+    lag_noted: bool,
     skipped: f64,
 }
 
@@ -242,58 +445,87 @@ impl Player {
 
     /// Открыть плеер; rate — частота PCM (моно s16le).
     pub fn start(&self, rate: usize) -> std::io::Result<()> {
-        self.stop(true);
-        let generation = self.generation.load(Ordering::Acquire);
-        let (up, out) = if rate > 0 && rate < OUT_RATE && OUT_RATE % rate == 0 { (Some(Upsampler::new(OUT_RATE / rate)), OUT_RATE) } else { (None, rate) };
-        let bypass = if self.mini1_pcm.is_none() {
-            crate::speakervol::duck_before_voice();
-            crate::speakervol::duck_gain().zip(crate::speakervol::bypass_pcm())
-        } else {
-            None
-        };
-        let mut cmd = if let Some(helper) = &self.mini1_pcm {
-            let mut cmd = Command::new(helper);
-            cmd.env("LD_LIBRARY_PATH", "/system/vendor/quasar/libs").arg(out.to_string());
-            cmd
-        } else {
-            let mut cmd = Command::new(if Path::new("/usr/bin/aplay").exists() { "/usr/bin/aplay" } else { "aplay" });
-            let device = bypass.map_or("default", |(_, pcm)| pcm);
-            cmd.args(["-q", "-D", device, "-t", "raw", "-f", "S16_LE", "-r", &out.to_string(), "-c", "1"]);
-            cmd
-        };
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        #[cfg(unix)]
-        unsafe {
-            use std::os::unix::process::CommandExt;
-            let parent_pid = std::process::id() as libc::pid_t;
-            cmd.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::getppid() != parent_pid {
-                    libc::_exit(1);
-                }
-                Ok(())
+        #[cfg(target_os = "android")]
+        {
+            self.stop(true);
+            let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+            let (up, out) = if rate > 0 && rate < OUT_RATE && OUT_RATE % rate == 0 {
+                (Some(Upsampler::new(OUT_RATE / rate)), OUT_RATE)
+            } else {
+                (None, rate.max(8000))
+            };
+            android_bridge::start_playback(out as u32, generation);
+            let mut current = self.cur.lock().unwrap();
+            *current = Some(Playing {
+                generation,
+                lim: Limiter::new(rate.max(8000)),
+                up,
+                boost: 1.0,
+                direct: false,
+                shaped: Vec::new(),
+                up_buf: Vec::new(),
+                out_bps: out.max(1) * 2,
+                in_rate: rate.max(1),
+                lag_noted: false,
+                skipped: 0.0,
             });
+            return Ok(());
         }
-        let mut child = cmd.spawn()?;
-        let stdin = child.stdin.take().unwrap();
-        shrink_pipe(&stdin);
-        let (tx, rx) = sync_channel::<Vec<u8>>(512);
-        let queued = Arc::new(AtomicUsize::new(0));
-        let pump_queued = queued.clone();
-        let pump = thread::Builder::new().name("aplay-pump".into()).stack_size(128 * 1024).spawn(move || pump(stdin, rx, pump_queued))?;
-        let mut current = self.cur.lock().unwrap();
-        if self.generation.load(Ordering::Acquire) != generation {
-            drop(tx);
-            interrupt(&child);
-            thread::spawn(move || reap_interrupted(&mut child));
-            return Err(std::io::ErrorKind::Interrupted.into());
+        #[cfg(not(target_os = "android"))]
+        {
+            self.stop(true);
+            let generation = self.generation.load(Ordering::Acquire);
+            let (up, out) = if rate > 0 && rate < OUT_RATE && OUT_RATE % rate == 0 { (Some(Upsampler::new(OUT_RATE / rate)), OUT_RATE) } else { (None, rate) };
+            let bypass = if self.mini1_pcm.is_none() {
+                crate::speakervol::duck_before_voice();
+                crate::speakervol::duck_gain().zip(crate::speakervol::bypass_pcm())
+            } else {
+                None
+            };
+            let mut cmd = if let Some(helper) = &self.mini1_pcm {
+                let mut cmd = Command::new(helper);
+                cmd.env("LD_LIBRARY_PATH", "/system/vendor/quasar/libs").arg(out.to_string());
+                cmd
+            } else {
+                let mut cmd = Command::new(if Path::new("/usr/bin/aplay").exists() { "/usr/bin/aplay" } else { "aplay" });
+                let device = bypass.map_or("default", |(_, pcm)| pcm);
+                cmd.args(["-q", "-D", device, "-t", "raw", "-f", "S16_LE", "-r", &out.to_string(), "-c", "1"]);
+                cmd
+            };
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            #[cfg(unix)]
+            unsafe {
+                use std::os::unix::process::CommandExt;
+                let parent_pid = std::process::id() as libc::pid_t;
+                cmd.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(1);
+                    }
+                    Ok(())
+                });
+            }
+            let mut child = cmd.spawn()?;
+            let stdin = child.stdin.take().unwrap();
+            shrink_pipe(&stdin);
+            let (tx, rx) = sync_channel::<Vec<u8>>(512);
+            let queued = Arc::new(AtomicUsize::new(0));
+            let pump_queued = queued.clone();
+            let pump = thread::Builder::new().name("aplay-pump".into()).stack_size(128 * 1024).spawn(move || pump(stdin, rx, pump_queued))?;
+            let mut current = self.cur.lock().unwrap();
+            if self.generation.load(Ordering::Acquire) != generation {
+                drop(tx);
+                interrupt(&child);
+                thread::spawn(move || reap_interrupted(&mut child));
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            *current = Some(Playing { child, queue: Some(tx), pump, lim: Limiter::new(rate), up, boost: 1.0, direct: false, bypass_gain: bypass.map(|(g, _)| g as f32), shaped: Vec::new(), up_buf: Vec::new(), queued, out_bps: out.max(1) * 2, in_rate: rate.max(1), lag_noted: false, skipped: 0.0 });
+            Ok(())
         }
-        *current = Some(Playing { child, queue: Some(tx), pump, lim: Limiter::new(rate), up, boost: 1.0, direct: false, bypass_gain: bypass.map(|(g, _)| g as f32), shaped: Vec::new(), up_buf: Vec::new(), queued, out_bps: out.max(1) * 2, in_rate: rate.max(1), lag_noted: false, skipped: 0.0 });
-        Ok(())
     }
 
     /// Доп. усиление голоса конкретного движка (ChatGPT по подписке приходит тише).
@@ -334,6 +566,7 @@ impl Player {
                 p.shaped.push(p.lim.next_f32(s as f32 * g));
             }
         }
+        #[cfg(not(target_os = "android"))]
         if let Some(bg) = p.bypass_gain {
             for s in p.shaped.iter_mut() {
                 *s = (*s as f32 * bg) as i16;
@@ -345,15 +578,23 @@ impl Player {
         } else {
             &p.shaped
         };
-        let mut b = Vec::with_capacity(src.len() * 2);
-        for &s in src {
-            b.extend_from_slice(&s.to_le_bytes());
+        #[cfg(target_os = "android")]
+        {
+            let gen_id = p.generation;
+            return android_bridge::push_playback(src, gen_id);
         }
-        let q = p.queue.as_ref().ok_or("плеер закрыт")?;
-        let len = b.len();
-        q.try_send(b).map_err(|_| "плеер не успевает")?;
-        p.queued.fetch_add(len, Ordering::Relaxed);
-        Ok(())
+        #[cfg(not(target_os = "android"))]
+        {
+            let mut b = Vec::with_capacity(src.len() * 2);
+            for &s in src {
+                b.extend_from_slice(&s.to_le_bytes());
+            }
+            let q = p.queue.as_ref().ok_or("плеер закрыт")?;
+            let len = b.len();
+            q.try_send(b).map_err(|_| "плеер не успевает")?;
+            p.queued.fetch_add(len, Ordering::Relaxed);
+            Ok(())
+        }
     }
 
     /// Кусок живого голоса из разговора. Голос приходит в реальном темпе, поэтому если aplay
@@ -363,7 +604,13 @@ impl Player {
         {
             let mut cur = self.cur.lock().unwrap();
             let p = cur.as_mut().ok_or("плеер не запущен")?;
-            let lag = p.queued.load(Ordering::Relaxed) as f64 / p.out_bps as f64;
+            let queued_now = {
+                #[cfg(target_os = "android")]
+                { android_bridge::queued_bytes() }
+                #[cfg(not(target_os = "android"))]
+                { p.queued.load(Ordering::Relaxed) }
+            };
+            let lag = queued_now as f64 / p.out_bps as f64;
             if lag < LIVE_LAG_OK && p.lag_noted {
                 p.lag_noted = false;
                 log::info!("динамик: голос догнал, выкинуто {:.2} с пауз", p.skipped);
@@ -391,59 +638,99 @@ impl Player {
     }
 
     pub fn finish_checked(&self, timeout: Duration) -> std::io::Result<()> {
-        let (mut p, generation) = {
-            let mut current = self.cur.lock().unwrap();
-            let Some(p) = current.take() else {
-                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "воспроизведение уже остановлено"));
+        #[cfg(target_os = "android")]
+        {
+            let (p, generation) = {
+                let mut current = self.cur.lock().unwrap();
+                let Some(p) = current.take() else {
+                    return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "воспроизведение уже остановлено"));
+                };
+                (p, self.generation.load(Ordering::Acquire))
             };
-            (p, self.generation.load(Ordering::Acquire))
-        };
-        let cancelled = || self.generation.load(Ordering::Acquire) != generation;
-        p.queue.take();
-        let start = Instant::now();
-        let pump = p.pump;
-        while !cancelled() && !pump.is_finished() && start.elapsed() < timeout {
-            thread::sleep(Duration::from_millis(10));
+            return android_bridge::wait_drained(p.generation, timeout, || self.generation.load(Ordering::Acquire) != generation);
         }
-        let status = wait_child(&mut p.child, timeout.saturating_sub(start.elapsed()).max(Duration::from_millis(200)), cancelled)?;
-        if !status.success() {
-            return Err(std::io::Error::other(format!("проигрыватель завершился ({status})")));
+        #[cfg(not(target_os = "android"))]
+        {
+            let (mut p, generation) = {
+                let mut current = self.cur.lock().unwrap();
+                let Some(p) = current.take() else {
+                    return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "воспроизведение уже остановлено"));
+                };
+                (p, self.generation.load(Ordering::Acquire))
+            };
+            let cancelled = || self.generation.load(Ordering::Acquire) != generation;
+            p.queue.take();
+            let start = Instant::now();
+            let pump = p.pump;
+            while !cancelled() && !pump.is_finished() && start.elapsed() < timeout {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let status = wait_child(&mut p.child, timeout.saturating_sub(start.elapsed()).max(Duration::from_millis(200)), cancelled)?;
+            if !status.success() {
+                return Err(std::io::Error::other(format!("проигрыватель завершился ({status})")));
+            }
+            if !pump.is_finished() {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "очередь звука не опустела вовремя"));
+            }
+            pump.join().map_err(|_| std::io::Error::other("поток вывода завершился аварийно"))?
         }
-        if !pump.is_finished() {
-            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "очередь звука не опустела вовремя"));
-        }
-        pump.join().map_err(|_| std::io::Error::other("поток вывода завершился аварийно"))?
     }
 
     /// Незамедлительно остановить звук. Ожидание aplay идёт в фоне.
     pub fn interrupt_now(&self) {
-        let playing = {
+        #[cfg(target_os = "android")]
+        {
             let mut current = self.cur.lock().unwrap();
-            self.generation.fetch_add(1, Ordering::AcqRel);
-            current.take()
-        };
-        if let Some(mut p) = playing {
-            p.queue.take();
-            interrupt(&p.child);
-            thread::spawn(move || reap_interrupted(&mut p.child));
+            let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+            current.take();
+            android_bridge::stop_playback(next_gen, true);
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let playing = {
+                let mut current = self.cur.lock().unwrap();
+                self.generation.fetch_add(1, Ordering::AcqRel);
+                current.take()
+            };
+            if let Some(mut p) = playing {
+                p.queue.take();
+                interrupt(&p.child);
+                thread::spawn(move || reap_interrupted(&mut p.child));
+            }
         }
     }
 
     /// Оборвать сразу (now) или дать доиграть буфер ALSA.
     pub fn stop(&self, now: bool) {
-        let playing = {
+        #[cfg(target_os = "android")]
+        {
             let mut current = self.cur.lock().unwrap();
-            if now { self.generation.fetch_add(1, Ordering::AcqRel); }
-            current.take()
-        };
-        let Some(mut p) = playing else { return };
-        p.queue.take();
-        if now {
-            interrupt(&p.child);
-            reap_interrupted(&mut p.child);
+            let next_gen = if now {
+                self.generation.fetch_add(1, Ordering::AcqRel) + 1
+            } else {
+                self.generation.load(Ordering::Acquire)
+            };
+            current.take();
+            android_bridge::stop_playback(next_gen, now);
             return;
         }
-        let _ = wait_child(&mut p.child, Duration::from_secs(2), || false);
+        #[cfg(not(target_os = "android"))]
+        {
+            let playing = {
+                let mut current = self.cur.lock().unwrap();
+                if now { self.generation.fetch_add(1, Ordering::AcqRel); }
+                current.take()
+            };
+            let Some(mut p) = playing else { return };
+            p.queue.take();
+            if now {
+                interrupt(&p.child);
+                reap_interrupted(&mut p.child);
+                return;
+            }
+            let _ = wait_child(&mut p.child, Duration::from_secs(2), || false);
+        }
     }
 }
 
@@ -735,7 +1022,7 @@ impl RawMicBuf {
 
 pub fn spawn_raw_mic(path: PathBuf) -> Arc<RawMicBuf> {
     let ring = RawMicBuf::new(16000 * 3);
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "android")))]
     {
         let r = ring.clone();
         thread::Builder::new()
@@ -771,7 +1058,7 @@ pub fn spawn_raw_mic(path: PathBuf) -> Arc<RawMicBuf> {
             })
             .ok();
     }
-    #[cfg(not(unix))]
+    #[cfg(any(not(unix), target_os = "android"))]
     let _ = path;
     ring
 }

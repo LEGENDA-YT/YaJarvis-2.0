@@ -1,9 +1,20 @@
-//! Какая это колонка: по дереву устройств и настройкам Алисы.
+//! Какая это колонка: по дереву устройств и настройкам Алисы; на Android — профиль приложения.
 
+#[cfg(not(target_os = "android"))]
 use std::sync::OnceLock;
 
 pub use jarvis_station::model::{Model, detect};
 
+#[cfg(target_os = "android")]
+pub fn station_model() -> &'static Model {
+    static M: Model = Model {
+        id: "android",
+        name: "Android (YaJarvis-2.0)",
+    };
+    &M
+}
+
+#[cfg(not(target_os = "android"))]
 pub fn station_model() -> &'static Model {
     static M: OnceLock<Model> = OnceLock::new();
     M.get_or_init(|| {

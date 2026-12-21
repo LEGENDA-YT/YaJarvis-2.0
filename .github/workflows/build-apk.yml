@@ -1,30 +1,45 @@
-name: Build YaJarvis-2.0 APK (Stage 2A - Android)
+name: Build & Release YaJarvis-2.0 APK
 
 on:
   push:
     branches: [main]
+    tags: ["v[0-9]*"]
   pull_request:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: build-apk-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  ANDROID_NDK_VERSION: 27.2.12479018
+  RUST_ANDROID_API: 29
+
 jobs:
-  android-apk:
-    name: Android Lint, Tests & APK (arm64-v8a, API 29-35)
+  build-and-release:
+    name: Svelte 5 + Rust JNI (arm64-v8a) + Android APK
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: android
     steps:
       - name: Checkout
         uses: actions/checkout@v6
         env:
           GIT_DEFAULT_HASH: sha256
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: yajarvis/package-lock.json
+
+      - name: Build Svelte 5 web panel
+        working-directory: yajarvis
+        run: |
+          npm ci
+          npm run build:panel
 
       - name: Set up JDK 17
         uses: actions/setup-java@v5
@@ -32,38 +47,100 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
+      - name: Set up Android SDK & NDK
         uses: android-actions/setup-android@v3
         with:
           log-accepted-android-sdk-licenses: "false"
-          packages: "platform-tools platforms;android-35 build-tools;34.0.0 build-tools;35.0.0"
+          packages: "platform-tools platforms;android-35 build-tools;34.0.0 build-tools;35.0.0 ndk;27.2.12479018 cmake;3.22.1"
+
+      - name: Install native build tools (ninja, libclang)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libclang-dev pkg-config
+
+      - name: Set up Rust & cargo-ndk
+        run: |
+          rustup update stable
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --locked
+
+      - name: Run Rust host unit tests
+        working-directory: yajarvis/jarvis
+        env:
+          JARVIS_UI: ${{ github.workspace }}/yajarvis/build/ui/panel
+        run: cargo test -p jarvis
+
+      - name: Cross-compile libyajarvis_core.so (arm64-v8a, API 29)
+        working-directory: yajarvis/jarvis
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.ANDROID_NDK_VERSION }}
+          JARVIS_UI: ${{ github.workspace }}/yajarvis/build/ui/panel
+          JARVIS_VERSION: 2.0.0-ci.${{ github.run_number }}
+          JARVIS_REPO: ${{ github.repository }}
+        run: |
+          mkdir -p "${{ github.workspace }}/android/jarvis-runtime/src/main/jniLibs"
+          cargo ndk \
+            -t arm64-v8a \
+            -p "${RUST_ANDROID_API}" \
+            -o "${{ github.workspace }}/android/jarvis-runtime/src/main/jniLibs" \
+            build --release -p jarvis-android-jni
+          ls -lh "${{ github.workspace }}/android/jarvis-runtime/src/main/jniLibs/arm64-v8a/libyajarvis_core.so"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
       - name: Ensure gradlew executable
+        working-directory: android
         run: chmod +x gradlew
 
       - name: Code style check (ktlint + spotless, diagnostic)
+        working-directory: android
         continue-on-error: true
         run: ./gradlew ktlintCheck spotlessCheck --continue
 
-      - name: Unit tests
+      - name: Android unit tests
+        working-directory: android
         run: ./gradlew test
 
       - name: Build Debug & Release APK
+        working-directory: android
         run: ./gradlew assembleDebug assembleRelease
 
-      - name: Upload Debug APK
+      - name: Prepare release assets
+        run: |
+          mkdir -p dist
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist/YaJarvis-2.0-arm64-debug.apk
+          cp android/app/build/outputs/apk/release/app-release.apk dist/YaJarvis-2.0-arm64-release.apk
+          (cd dist && sha256sum YaJarvis-2.0-arm64-*.apk > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Upload APK Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: YaJarvis-2.0-stage2a-arm64-debug
-          path: android/app/build/outputs/apk/debug/*.apk
+          name: YaJarvis-2.0-arm64-apk
+          path: dist/*
           if-no-files-found: error
 
-      - name: Upload Release APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: YaJarvis-2.0-stage2a-arm64-release
-          path: android/app/build/outputs/apk/release/*.apk
-          if-no-files-found: error
+      - name: Publish to GitHub Releases
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            TITLE="YaJarvis-2.0 ${TAG}"
+            EXTRA_FLAGS=""
+            TARGET_FLAG=""
+          else
+            TAG="nightly-main"
+            TITLE="YaJarvis-2.0 (Nightly main #${GITHUB_RUN_NUMBER})"
+            EXTRA_FLAGS="--prerelease"
+            TARGET_FLAG="--target main"
+          fi
+          NOTES=$(printf 'Автоматическая сборка YaJarvis-2.0 (arm64-v8a, Android 10+ / API 29-35).\n\n- Commit: `%s`\n- Run: #%s\n\n### Контрольные суммы (SHA-256)\n```text\n%s\n```' "${GITHUB_SHA}" "${GITHUB_RUN_NUMBER}" "$(cat dist/SHA256SUMS.txt)")
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/YaJarvis-2.0-arm64-debug.apk dist/YaJarvis-2.0-arm64-release.apk dist/SHA256SUMS.txt --clobber
+            gh release edit "${TAG}" --title "${TITLE}" --notes "${NOTES}"
+          else
+            gh release create "${TAG}" dist/YaJarvis-2.0-arm64-debug.apk dist/YaJarvis-2.0-arm64-release.apk dist/SHA256SUMS.txt ${TARGET_FLAG} ${EXTRA_FLAGS} --title "${TITLE}" --notes "${NOTES}"
+          fi

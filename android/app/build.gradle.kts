@@ -54,6 +54,7 @@ dependencies {
     implementation(project(":domain"))
     implementation(project(":bridge"))
     implementation(project(":station"))
+    implementation(project(":jarvis-runtime"))
     implementation(files("../bridge/libs/hev-socks5-tunnel-2.19.3.aar"))
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")

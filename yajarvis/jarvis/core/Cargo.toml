@@ -11,6 +11,10 @@ default = ["lua"]
 lua = ["dep:mlua"]
 native-plugins = ["dep:jarvis-native-plugins"]
 
+[lib]
+name = "jarvis_core"
+path = "src/lib.rs"
+
 [[bin]]
 name = "jarvis"
 path = "src/main.rs"

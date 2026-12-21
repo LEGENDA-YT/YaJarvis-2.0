@@ -54,7 +54,9 @@ import dev.alicebridge.app.ui.screens.JournalScreen
 import dev.alicebridge.app.ui.screens.ModelsScreen
 import dev.alicebridge.app.ui.screens.PrepareScreen
 import dev.alicebridge.app.ui.screens.ResetScreen
+import dev.alicebridge.app.ui.screens.JarvisPanelScreen
 import dev.alicebridge.app.ui.screens.SettingsScreen
+import dev.alicebridge.jarvis.JarvisHealthState
 import dev.alicebridge.app.ui.theme.AbColors
 import dev.alicebridge.app.ui.theme.AliceBridgeTheme
 import dev.alicebridge.bridge.RootShell
@@ -85,6 +87,7 @@ data class StationModel(
 
 class MainActivity : ComponentActivity() {
     private val repository get() = (application as BridgeApplication).repository
+    private val jarvis get() = (application as BridgeApplication).jarvis
     private val releaseUpdates by lazy { ReleaseUpdates(this, repository) }
     private val config get() = getSharedPreferences("v2-config", MODE_PRIVATE)
     private fun service(action: String, ip: String? = null) {
@@ -152,6 +155,12 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         releaseUpdates.check()
+        if (!jarvis.manuallyStopped &&
+            repository.unifiedConfig().jarvisAutoStart &&
+            jarvis.state.value.state == JarvisHealthState.STOPPED
+        ) {
+            jarvis.start()
+        }
     }
     override fun onDestroy() {
         releaseUpdates.close()
@@ -406,6 +415,7 @@ class MainActivity : ComponentActivity() {
                                 "guide" -> "Shizuku"
                                 "journal" -> "Журнал"
                                 "settings" -> "Настройки"
+                                "jarvis" -> "YaJarvis"
                                 else -> "AliceBridge"
                             }
                         },
@@ -419,12 +429,34 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 if (page == "home") {
+                    TextButton(onClick = { page = "jarvis" }) { Text("Джарвис") }
                     TextButton(onClick = { page = "journal" }) { Text("Журнал") }
                     IconButton(onClick = {
                         page = "settings"
                     }) { Icon(Icons.Default.Settings, "Настройки", tint = AbColors.Purple) }
                 }
             }
+            if (page == "jarvis") {
+                val jarvisState by jarvis.state.collectAsStateWithLifecycle()
+                JarvisPanelScreen(
+                    state = jarvisState,
+                    onStart = { jarvis.start() },
+                    onStop = { jarvis.stop() },
+                    onModeChange = { nextMode ->
+                        val cfg = repository.unifiedConfig().copy(jarvisMode = nextMode)
+                        repository.updateUnifiedConfig(cfg)
+                        jarvis.setMode(nextMode)
+                    },
+                    onRequestMicPermission = {
+                        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+                            android.content.pm.PackageManager.PERMISSION_GRANTED
+                        ) {
+                            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2)
+                        }
+                    },
+                    onOpenExternalUrl = onOpenUrl,
+                )
+            } else {
             val contentScroll = rememberScrollState()
             LaunchedEffect(state.error) { if (state.error.isNotBlank()) contentScroll.animateScrollTo(0) }
             Column(
@@ -649,6 +681,7 @@ class MainActivity : ComponentActivity() {
                     )
                 }
                 Spacer(Modifier.height(24.dp))
+            }
             }
         }
     }

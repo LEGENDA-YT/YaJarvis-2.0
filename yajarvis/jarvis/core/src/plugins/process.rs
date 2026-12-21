@@ -192,11 +192,37 @@ impl Process {
         info: Value,
         settings: Map<String, Value>,
     ) -> Result<Arc<Self>, String> {
-        let exe = dir.join(&manifest.main);
-        if !exe.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
-            return Err("Исполняемый файл Rust-плагина отсутствует".into());
-        }
-        let exe = exe.canonicalize().map_err(|e| e.to_string())?;
+        let exe = {
+            #[cfg(target_os = "android")]
+            {
+                let safe_id: String = manifest
+                    .id
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+                    .collect();
+                if let Some(lib_dir) = std::env::var_os("JARVIS_NATIVE_LIB_DIR") {
+                    let candidate = Path::new(&lib_dir).join(format!("libjarvis_plugin_{safe_id}.so"));
+                    if candidate.is_file() {
+                        candidate.canonicalize().map_err(|e| e.to_string())?
+                    } else {
+                        return Err(format!(
+                            "На Android 10+ бинарный плагин «{}» требует libjarvis_plugin_{safe_id}.so в nativeLibraryDir",
+                            manifest.id
+                        ));
+                    }
+                } else {
+                    return Err("JARVIS_NATIVE_LIB_DIR не задан для запуска Rust-плагинов на Android".into());
+                }
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let p = dir.join(&manifest.main);
+                if !p.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+                    return Err("Исполняемый файл Rust-плагина отсутствует".into());
+                }
+                p.canonicalize().map_err(|e| e.to_string())?
+            }
+        };
         let data = dir.join("data");
         tokio::fs::create_dir_all(&data)
             .await

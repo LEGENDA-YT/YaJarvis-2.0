@@ -15,16 +15,42 @@ pub struct Official {
 }
 
 impl Official {
+    fn resolve_exe(manifest: &Manifest, dir: &Path) -> Result<std::path::PathBuf, String> {
+        #[cfg(target_os = "android")]
+        {
+            let _ = dir;
+            let safe_id: String = manifest
+                .id
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+                .collect();
+            if let Some(lib_dir) = std::env::var_os("JARVIS_NATIVE_LIB_DIR") {
+                let candidate = Path::new(&lib_dir).join(format!("libjarvis_plugin_{safe_id}.so"));
+                if candidate.is_file() {
+                    return candidate.canonicalize().map_err(|e| e.to_string());
+                }
+            }
+            return Err(format!(
+                "На Android 10+ плагин «{}» должен поставляться в nativeLibraryDir (libjarvis_plugin_{safe_id}.so) из-за ограничений SELinux W^X",
+                manifest.name
+            ));
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let exe = dir.join(&manifest.main);
+            if !exe.symlink_metadata().is_ok_and(|entry| entry.is_file()) {
+                return Err("Бинарник плагина отсутствует".into());
+            }
+            exe.canonicalize().map_err(|error| error.to_string())
+        }
+    }
+
     pub async fn start(
         manifest: Manifest,
         dir: &Path,
         host: Weak<Host>,
     ) -> Result<Arc<Self>, String> {
-        let exe = dir.join(&manifest.main);
-        if !exe.symlink_metadata().is_ok_and(|entry| entry.is_file()) {
-            return Err("Бинарник плагина отсутствует".into());
-        }
-        let exe = exe.canonicalize().map_err(|error| error.to_string())?;
+        let exe = Self::resolve_exe(&manifest, dir)?;
         let data = dir.join("data");
         let core = host.upgrade().ok_or("Ядро завершилось")?;
         let core_data = core

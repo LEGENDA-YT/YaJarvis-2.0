@@ -13,4 +13,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "AliceBridge2"
-include(":domain", ":bridge", ":station", ":app")
+include(":domain", ":bridge", ":station", ":jarvis-runtime", ":app")

@@ -14,6 +14,7 @@ import dev.alicebridge.domain.SetupSession
 import dev.alicebridge.domain.StartupGate
 import dev.alicebridge.domain.StationEvent
 import dev.alicebridge.domain.UnifiedConfig
+import dev.alicebridge.jarvis.JarvisSupervisor
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
@@ -31,9 +32,14 @@ class BridgeApplication : Application() {
     lateinit var repository: SessionRepository
         private set
 
+    lateinit var jarvis: JarvisSupervisor
+        private set
+
     override fun onCreate() {
         super.onCreate()
+        if (getProcessName().endsWith(":jarvis")) return
         repository = SessionRepository(this)
+        jarvis = JarvisSupervisor(this) { repository.unifiedConfig() }
         val config = getSharedPreferences("v2-config", MODE_PRIVATE)
         if (!config.getBoolean("public_defaults_1_0_0", false)) {
             val old = getSharedPreferences("config", MODE_PRIVATE)
