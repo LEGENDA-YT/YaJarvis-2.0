@@ -466,7 +466,8 @@ class SetupService :
             }
             require(repository.state.value.startupGate.ready) { "Не все проверки точки и DNS прошли успешно" }
             startCaHeartbeat()
-            val activeSession = repository.state.value.session ?: error("Сеанс настройки не инициализирован")`n            repository.save(activeSession.copy(phase = SetupPhase.WAITING_STATION))
+            val activeSession = repository.state.value.session ?: error("Сеанс настройки не инициализирован")
+            repository.save(activeSession.copy(phase = SetupPhase.WAITING_STATION))
             repository.change { it.copy(hotspotReady = true, busy = false) }
             status(
                 "Точка готова — подключите Алису",
