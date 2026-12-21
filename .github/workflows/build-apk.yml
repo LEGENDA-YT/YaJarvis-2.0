@@ -74,6 +74,7 @@ jobs:
         working-directory: yajarvis/jarvis
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.ANDROID_NDK_VERSION }}
+          ANDROID_NDK_ROOT: ${{ env.ANDROID_HOME }}/ndk/${{ env.ANDROID_NDK_VERSION }}
           JARVIS_UI: ${{ github.workspace }}/yajarvis/build/ui/panel
           JARVIS_VERSION: 2.0.0-ci.${{ github.run_number }}
           JARVIS_REPO: ${{ github.repository }}
@@ -81,7 +82,7 @@ jobs:
           mkdir -p "${{ github.workspace }}/android/jarvis-runtime/src/main/jniLibs"
           cargo ndk \
             -t arm64-v8a \
-            -p "${RUST_ANDROID_API}" \
+            --platform "${RUST_ANDROID_API}" \
             -o "${{ github.workspace }}/android/jarvis-runtime/src/main/jniLibs" \
             build --release -p jarvis-android-jni
           ls -lh "${{ github.workspace }}/android/jarvis-runtime/src/main/jniLibs/arm64-v8a/libyajarvis_core.so"
